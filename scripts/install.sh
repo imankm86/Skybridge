@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Installs skybridged + skybridge and registers the macOS LaunchDaemon.
+# Automatically downloads prebuilt macOS binaries from GitHub Releases if Go is not installed.
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -19,13 +20,18 @@ fi
 PREBUILT_DIR="${ROOT_DIR}/dist/darwin-${GOARCH}"
 DAEMON_BIN="${PREBUILT_DIR}/skybridged"
 CLI_BIN="${PREBUILT_DIR}/skybridge"
+RELEASE_URL="https://github.com/imankm86/Skybridge/releases/latest/download/skybridge-darwin-${GOARCH}.tar.gz"
 
 if [[ ! -x "${DAEMON_BIN}" || ! -x "${CLI_BIN}" ]]; then
-  if command -v go >/dev/null 2>&1; then
-    echo "Building SkyBridge binaries for darwin/${GOARCH}..."
+  mkdir -p "${PREBUILT_DIR}"
+  echo "Downloading prebuilt macOS (${GOARCH}) binaries from GitHub Releases..."
+  if curl -fsSL "${RELEASE_URL}" | tar -xz -C "${PREBUILT_DIR}"; then
+    chmod +x "${DAEMON_BIN}" "${CLI_BIN}"
+  elif command -v go >/dev/null 2>&1; then
+    echo "Release download unavailable; building SkyBridge binaries for darwin/${GOARCH}..."
     (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
   else
-    echo "error: prebuilt binaries not found in ${PREBUILT_DIR} and 'go' is not installed."
+    echo "error: could not download prebuilt binaries from ${RELEASE_URL} and 'go' is not installed."
     exit 1
   fi
 fi
@@ -44,4 +50,4 @@ sleep 1
 echo
 skybridge doctor || true
 echo
-echo "Installed! Run 'skybridge start' when your iPhone is plugged in."
+echo "Installed! Run 'skybridge ui' for the control panel, or 'skybridge start' when your iPhone is plugged in."

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds a self-contained, double-clickable macOS menu bar app: dist/SkyBridge.app
-# Run on macOS (macOS 13+ with Xcode Command Line Tools).
+# Run on macOS (macOS 13+ with Xcode Command Line Tools). Go is NOT required—
+# prebuilt macOS binaries are downloaded automatically from GitHub Releases if missing.
 # Pass --install to copy directly into /Applications/SkyBridge.app and launch it.
 set -euo pipefail
 
@@ -17,18 +18,28 @@ GOARCH="amd64"
 
 APP_DIR="${ROOT_DIR}/dist/SkyBridge.app"
 PREBUILT_DIR="${ROOT_DIR}/dist/darwin-${GOARCH}"
+RELEASE_URL="https://github.com/imankm86/Skybridge/releases/latest/download/skybridge-darwin-${GOARCH}.tar.gz"
 
 if [[ ! -x "${PREBUILT_DIR}/skybridged" || ! -x "${PREBUILT_DIR}/skybridge" ]]; then
-  if ! command -v go >/dev/null 2>&1; then
-    echo "error: Go is required to build skybridge/skybridged (brew install go)"
+  mkdir -p "${PREBUILT_DIR}"
+  echo "Downloading prebuilt macOS (${GOARCH}) binaries from GitHub Releases..."
+  if curl -fsSL "${RELEASE_URL}" | tar -xz -C "${PREBUILT_DIR}"; then
+    chmod +x "${PREBUILT_DIR}/skybridge" "${PREBUILT_DIR}/skybridged"
+  elif command -v go >/dev/null 2>&1; then
+    echo "Release download unavailable; building Go binaries locally for darwin/${GOARCH}..."
+    (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
+  else
+    echo "error: could not download prebuilt binaries from ${RELEASE_URL} and Go is not installed."
+    echo "       Check internet connectivity or install Go with: brew install go"
     exit 1
   fi
-  echo "Building Go binaries for darwin/${GOARCH}..."
-  (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
 fi
 
 if ! command -v swift >/dev/null 2>&1; then
-  echo "error: Swift toolchain not found. Install with: xcode-select --install"
+  echo "error: Swift toolchain not found (needed only for the native menu bar app)."
+  echo "       Either install Xcode Command Line Tools: xcode-select --install"
+  echo "       Or run the built-in browser UI right now without Xcode:"
+  echo "         ./scripts/install.sh && skybridge ui"
   exit 1
 fi
 
