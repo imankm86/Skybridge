@@ -4,7 +4,7 @@ DIST_DIR := dist
 VERSION ?= 0.1.0
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all test test-race build build-darwin-arm64 build-darwin-amd64 build-darwin clean
+.PHONY: all test test-race build build-darwin-arm64 build-darwin-amd64 build-darwin build-app clean
 
 all: test build-darwin
 
@@ -30,6 +30,9 @@ build-darwin-amd64:
 	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST_DIR)/darwin-amd64/$(APP_NAME) ./cmd/skybridge
 
 build-darwin: build-darwin-arm64 build-darwin-amd64
+
+build-app:
+	./scripts/build-app.sh
 
 clean:
 	rm -rf $(DIST_DIR)

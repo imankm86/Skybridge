@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyBridge — Flight USB Sharing</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --card: #171c26;
+    --card-2: #1e2533;
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #f3f5f8;
+    --muted: #9aa4b5;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --fail: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(circle at top, #182235, var(--bg) 60%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .panel {
+    width: 100%;
+    max-width: 390px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 20px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .logo {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, #2563eb, #0ea5e9);
+    display: grid;
+    place-items: center;
+    font-size: 19px;
+  }
+  .title { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+  .subtitle { font-size: 12px; color: var(--muted); }
+  .pill {
+    font-size: 11px;
+    font-weight: 650;
+    padding: 4px 9px;
+    border-radius: 999px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: rgba(154,164,181,0.16);
+    color: var(--muted);
+  }
+  .pill.active { background: rgba(34,197,94,0.18); color: #4ade80; }
+  .pill.warn { background: rgba(245,158,11,0.18); color: #fbbf24; }
+  .pill.fail { background: rgba(239,68,68,0.18); color: #f87171; }
+
+  .hero-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .hero-label { font-size: 15px; font-weight: 600; }
+  .hero-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  .switch {
+    position: relative;
+    width: 52px;
+    height: 30px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    background: #334155;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background .2s ease;
+  }
+  .slider::before {
+    content: "";
+    position: absolute;
+    width: 24px;
+    height: 24px;
+    left: 3px;
+    top: 3px;
+    background: #fff;
+    border-radius: 50%;
+    transition: transform .2s ease;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+  }
+  .switch input:checked + .slider { background: var(--ok); }
+  .switch input:checked + .slider::before { transform: translateX(22px); }
+  .switch input:disabled + .slider { opacity: 0.45; cursor: not-allowed; }
+
+  .card {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 13px 14px;
+    margin-bottom: 12px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .row + .row { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .status-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #64748b;
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 4px rgba(34,197,94,0.16); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 4px rgba(245,158,11,0.16); }
+  .dot.fail { background: var(--fail); box-shadow: 0 0 0 4px rgba(239,68,68,0.16); }
+  .item-title { font-size: 13px; font-weight: 600; }
+  .item-detail { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .btn {
+    border: 1px solid var(--border);
+    background: rgba(255,255,255,0.06);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 9px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background .15s ease;
+  }
+  .btn:hover { background: rgba(255,255,255,0.12); }
+  .btn:disabled { opacity: 0.5; cursor: wait; }
+
+  .segmented {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .seg-btn {
+    border: 1px solid var(--border);
+    background: rgba(255,255,255,0.03);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 8px 6px;
+    border-radius: 9px;
+    cursor: pointer;
+  }
+  .seg-btn.active {
+    background: rgba(59,130,246,0.22);
+    border-color: rgba(59,130,246,0.55);
+    color: #fff;
+  }
+
+  .banner {
+    display: none;
+    border-radius: 11px;
+    padding: 10px 12px;
+    font-size: 12px;
+    line-height: 1.4;
+    margin-bottom: 12px;
+  }
+  .banner.show { display: block; }
+  .banner.warn { background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.35); color: #fde68a; }
+  .banner.fail { background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.35); color: #fecaca; }
+
+  .stats {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .stat-box {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+  .stat-label { font-size: 11px; color: var(--muted); }
+  .stat-val { font-size: 14px; font-weight: 650; margin-top: 2px; }
+
+  .checks { margin-top: 10px; display: none; }
+  .checks.show { display: block; }
+  .check-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 7px 0;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .check-hint { color: var(--muted); font-size: 11px; margin-top: 2px; }
+
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .checkbox-label { display: flex; align-items: center; gap: 7px; cursor: pointer; color: var(--text); }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <div class="header">
+      <div class="brand">
+        <div class="logo">✈</div>
+        <div>
+          <div class="title">SkyBridge</div>
+          <div class="subtitle">MacBook → iPhone USB</div>
+        </div>
+      </div>
+      <div id="statePill" class="pill">CONNECTING</div>
+    </div>
+
+    <div id="alertBanner" class="banner"></div>
+
+    <div class="hero-toggle">
+      <div>
+        <div class="hero-label">Share Flight Wi-Fi</div>
+        <div id="heroSub" class="hero-sub">Off — click switch to share over USB</div>
+      </div>
+      <label class="switch">
+        <input id="shareSwitch" type="checkbox">
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <div class="status-left">
+          <span id="usbDot" class="dot"></span>
+          <div style="min-width:0">
+            <div id="usbTitle" class="item-title">Checking iPhone USB…</div>
+            <div id="usbDetail" class="item-detail">Plug in with a data cable</div>
+          </div>
+        </div>
+        <button id="checkUsbBtn" class="btn">Check USB</button>
+      </div>
+      <div class="row">
+        <div class="status-left">
+          <span id="wifiDot" class="dot"></span>
+          <div style="min-width:0">
+            <div id="wifiTitle" class="item-title">Upstream Wi-Fi</div>
+            <div id="wifiDetail" class="item-detail">Detecting…</div>
+          </div>
+        </div>
+        <button id="diagBtn" class="btn">Diagnostics</button>
+      </div>
+      <div id="checksBox" class="checks"></div>
+    </div>
+
+    <div class="card">
+      <div class="item-title">Traffic Mode</div>
+      <div class="segmented">
+        <button class="seg-btn" data-mode="nat">NAT (All Apps)</button>
+        <button class="seg-btn" data-mode="proxy">Stealth Proxy</button>
+        <button class="seg-btn" data-mode="both">Both</button>
+      </div>
+      <div id="proxyInfo" class="item-detail" style="margin-top:8px; display:none;"></div>
+    </div>
+
+    <div id="statsGrid" class="stats" style="display:none;">
+      <div class="stat-box">
+        <div class="stat-label">↓ To iPhone</div>
+        <div id="statDown" class="stat-val">0 B</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label">↑ From iPhone</div>
+        <div id="statUp" class="stat-val">0 B</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <label class="checkbox-label">
+        <input id="autoCheck" type="checkbox">
+        Auto-share when iPhone plugs in
+      </label>
+      <span id="updatedAt"></span>
+    </div>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let diagOpen = false;
+let busy = false;
+
+function fmtBytes(b) {
+  if (!b || b < 1024) return (b || 0) + ' B';
+  const units = ['KiB','MiB','GiB','TiB'];
+  let i = -1;
+  do { b /= 1024; i++; } while (b >= 1024 && i < units.length - 1);
+  return b.toFixed(1) + ' ' + units[i];
+}
+
+function showBanner(type, text) {
+  const el = $('alertBanner');
+  if (!text) { el.className = 'banner'; el.textContent = ''; return; }
+  el.className = 'banner show ' + type;
+  el.textContent = text;
+}
+
+function render(st) {
+  if (!st) return;
+  const pill = $('statePill');
+  pill.textContent = (st.state || 'idle').replace('_', ' ');
+  pill.className = 'pill ' + (st.state === 'active' ? 'active' : (st.state === 'conflict' || st.state === 'error' ? 'fail' : (st.enabled ? 'warn' : '')));
+
+  $('shareSwitch').checked = !!st.enabled;
+  $('shareSwitch').disabled = !!st.daemon_offline;
+  $('autoCheck').checked = !!st.auto_start;
+  $('autoCheck').disabled = !!st.daemon_offline;
+
+  if (st.daemon_offline) {
+    $('heroSub').textContent = 'Daemon not running — run ./scripts/install.sh';
+    showBanner('warn', 'skybridged is not running yet. USB check still works below; run ./scripts/install.sh on your MacBook to enable sharing.');
+  } else if (st.state === 'active') {
+    $('heroSub').textContent = st.lease ? `Sharing to iPhone (${st.lease.ip})` : `Active on ${st.usb.interface_name} — waiting for iPhone DHCP`;
+    showBanner('', '');
+  } else if (st.last_error) {
+    $('heroSub').textContent = 'Attention needed';
+    showBanner(st.state === 'conflict' || st.state === 'error' ? 'fail' : 'warn', st.last_error);
+  } else {
+    $('heroSub').textContent = st.enabled ? 'Waiting for iPhone USB cable…' : 'Off — click switch to share over USB';
+    showBanner('', '');
+  }
+
+  // USB Connectivity Card
+  const usb = st.usb || {};
+  if (usb.hotspot_conflict) {
+    $('usbDot').className = 'dot fail';
+    $('usbTitle').textContent = 'Personal Hotspot Conflict';
+    $('usbDetail').textContent = `Turn OFF Personal Hotspot on iPhone (${usb.existing_ipv4 || '172.20.10.x'})`;
+  } else if (usb.usb_connected && usb.interface_name) {
+    $('usbDot').className = 'dot ok';
+    $('usbTitle').textContent = `iPhone Connected (${usb.interface_name})`;
+    $('usbDetail').textContent = st.lease
+      ? `IP ${st.lease.ip} · ${st.lease.hostname || usb.hardware_port || 'USB Ethernet'}`
+      : `${usb.hardware_port || 'CDC-NCM'} ready — Airplane Mode supported`;
+  } else if (usb.usb_connected && usb.needs_cdc_activation) {
+    $('usbDot').className = 'dot warn';
+    $('usbTitle').textContent = 'iPhone Plugged In (USB)';
+    $('usbDetail').textContent = 'Unlock & tap Trust — toggle Share to activate USB Ethernet';
+  } else {
+    $('usbDot').className = 'dot';
+    $('usbTitle').textContent = 'No iPhone Detected';
+    $('usbDetail').textContent = 'Connect iPhone with a data-capable USB cable';
+  }
+
+  // Upstream Wi-Fi Card
+  const up = st.upstream || {};
+  if (up.interface) {
+    if (up.online) {
+      $('wifiDot').className = 'dot ok';
+      $('wifiTitle').textContent = `Wi-Fi Online (${up.interface})`;
+      $('wifiDetail').textContent = `IP ${up.ipv4 || '—'} · Ready to share`;
+    } else if (up.captive_portal) {
+      $('wifiDot').className = 'dot warn';
+      $('wifiTitle').textContent = `Captive Portal (${up.interface})`;
+      $('wifiDetail').textContent = 'Sign in to airline Wi-Fi in your browser first';
+    } else {
+      $('wifiDot').className = 'dot fail';
+      $('wifiTitle').textContent = `Wi-Fi Offline (${up.interface})`;
+      $('wifiDetail').textContent = up.probe_message || 'No internet access';
+    }
+  } else {
+    $('wifiDot').className = 'dot';
+    $('wifiTitle').textContent = 'Upstream Wi-Fi';
+    $('wifiDetail').textContent = 'Click Check USB to probe';
+  }
+
+  document.querySelectorAll('.seg-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === st.mode);
+    btn.disabled = !!st.daemon_offline;
+  });
+
+  if (st.proxy_addr) {
+    $('proxyInfo').style.display = 'block';
+    $('proxyInfo').textContent = `Proxy: ${st.proxy_addr}  ·  PAC: ${st.wpad_url}`;
+  } else {
+    $('proxyInfo').style.display = 'none';
+  }
+
+  if (st.state === 'active' || st.session_bytes_in > 0 || st.session_bytes_out > 0) {
+    $('statsGrid').style.display = 'grid';
+    $('statDown').textContent = `${fmtBytes(st.session_bytes_out)} (${fmtBytes(Math.round(st.rate_out_bps || 0))}/s)`;
+    $('statUp').textContent = `${fmtBytes(st.session_bytes_in)} (${fmtBytes(Math.round(st.rate_in_bps || 0))}/s)`;
+  } else {
+    $('statsGrid').style.display = 'none';
+  }
+
+  $('updatedAt').textContent = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  return await res.json();
+}
+
+async function refresh() {
+  if (busy) return;
+  try { render(await api('/api/status')); } catch {}
+}
+
+$('shareSwitch').addEventListener('change', async (e) => {
+  busy = true;
+  try {
+    const path = e.target.checked ? '/api/start' : '/api/stop';
+    render(await api(path, { method: 'POST' }));
+  } finally { busy = false; }
+});
+
+$('checkUsbBtn').addEventListener('click', async () => {
+  const btn = $('checkUsbBtn');
+  btn.disabled = true;
+  btn.textContent = 'Checking…';
+  try {
+    render(await api('/api/check-usb', { method: 'POST' }));
+    if (diagOpen) await loadDoctor();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Check USB';
+  }
+});
+
+$('autoCheck').addEventListener('change', async (e) => {
+  render(await api('/api/auto', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: e.target.checked })
+  }));
+});
+
+document.querySelectorAll('.seg-btn').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    render(await api('/api/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: btn.dataset.mode })
+    }));
+  });
+});
+
+async function loadDoctor() {
+  const rep = await api('/api/doctor');
+  const box = $('checksBox');
+  box.innerHTML = (rep.checks || []).map(c => `
+    <div class="check-item">
+      <span class="dot ${c.status}" style="margin-top:3px"></span>
+      <div>
+        <div><strong>${c.name}</strong>: ${c.detail}</div>
+        ${c.hint ? `<div class="check-hint">${c.hint}</div>` : ''}
+      </div>
+    </div>
+  `).join('');
+}
+
+$('diagBtn').addEventListener('click', async () => {
+  diagOpen = !diagOpen;
+  $('checksBox').classList.toggle('show', diagOpen);
+  if (diagOpen) await loadDoctor();
+});
+
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>

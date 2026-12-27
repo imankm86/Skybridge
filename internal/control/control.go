@@ -83,6 +83,7 @@ type Handler interface {
 	StopSharing(ctx context.Context) error
 	SetMode(ctx context.Context, mode config.Mode) error
 	SetAutoStart(enabled bool)
+	CheckUSB(ctx context.Context) (StatusSnapshot, error)
 	Doctor(ctx context.Context) DoctorReport
 	Logs() []string
 }
@@ -104,6 +105,7 @@ func NewServer(socketPath string, h Handler) *Server {
 	mux.HandleFunc("/stop", s.handleStop)
 	mux.HandleFunc("/mode", s.handleMode)
 	mux.HandleFunc("/auto", s.handleAuto)
+	mux.HandleFunc("/check-usb", s.handleCheckUSB)
 	mux.HandleFunc("/doctor", s.handleDoctor)
 	mux.HandleFunc("/logs", s.handleLogs)
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -205,6 +207,19 @@ func (s *Server) handleAuto(w http.ResponseWriter, r *http.Request) {
 	}
 	s.handler.SetAutoStart(req.Enabled)
 	writeJSON(w, http.StatusOK, s.handler.Status())
+}
+
+func (s *Server) handleCheckUSB(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st, err := s.handler.CheckUSB(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +332,12 @@ func (c *Client) SetMode(ctx context.Context, mode config.Mode) (StatusSnapshot,
 func (c *Client) SetAutoStart(ctx context.Context, enabled bool) (StatusSnapshot, error) {
 	var st StatusSnapshot
 	err := c.do(ctx, http.MethodPost, "/auto", AutoRequest{Enabled: enabled}, &st)
+	return st, err
+}
+
+func (c *Client) CheckUSB(ctx context.Context) (StatusSnapshot, error) {
+	var st StatusSnapshot
+	err := c.do(ctx, http.MethodPost, "/check-usb", nil, &st)
 	return st, err
 }
 

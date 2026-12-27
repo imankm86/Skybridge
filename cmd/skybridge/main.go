@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
 	"skybridge/internal/config"
 	"skybridge/internal/control"
+	"skybridge/internal/ui"
 )
 
 var version = "0.1.0-dev"
@@ -18,6 +22,8 @@ var version = "0.1.0-dev"
 func main() {
 	socketPath := flag.String("socket", config.Default().SocketPath, "path to skybridged Unix socket")
 	jsonOut := flag.Bool("json", false, "output raw JSON")
+	uiAddr := flag.String("addr", "127.0.0.1:18800", "listen address for `skybridge ui`")
+	noOpen := flag.Bool("no-open", false, "do not auto-open browser for `skybridge ui`")
 	flag.Usage = printUsage
 	flag.Parse()
 
@@ -36,14 +42,34 @@ func main() {
 		return
 	}
 
+	client := control.NewClient(*socketPath)
+
+	if cmd == "ui" {
+		url := "http://" + *uiAddr
+		fmt.Printf("SkyBridge UI running at %s (Ctrl+C to stop)\n", url)
+		if !*noOpen && runtime.GOOS == "darwin" {
+			_ = exec.Command("open", url).Start()
+		}
+		srv := &http.Server{
+			Addr:              *uiAddr,
+			Handler:           ui.Handler(client),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		must(srv.ListenAndServe())
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-
-	client := control.NewClient(*socketPath)
 
 	switch cmd {
 	case "status":
 		st, err := client.Status(ctx)
+		must(err)
+		renderStatus(st, *jsonOut)
+
+	case "check-usb":
+		st, err := client.CheckUSB(ctx)
 		must(err)
 		renderStatus(st, *jsonOut)
 
@@ -238,7 +264,9 @@ Usage:
   skybridge [flags] <command>
 
 Commands:
+  ui                   Launch compact local control UI in browser
   status               Show current USB, lease, upstream Wi-Fi, and traffic stats
+  check-usb            Run an immediate live check of iPhone USB & Wi-Fi readiness
   start                Enable USB internet sharing now
   stop                 Disable sharing and cleanly flush pf rules
   toggle               Toggle sharing ON/OFF
@@ -250,6 +278,8 @@ Commands:
 
 Flags:
   -socket string       Path to skybridged Unix socket (default "/var/run/skybridge.sock")
+  -addr string         Listen address for ui (default "127.0.0.1:18800")
+  -no-open             Do not auto-open browser on macOS for ui
   -json                Emit JSON output
 `)
 }

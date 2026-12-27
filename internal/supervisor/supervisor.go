@@ -195,6 +195,33 @@ func (s *Supervisor) SetAutoStart(enabled bool) {
 	s.logf("auto_start set to %v", enabled)
 }
 
+// CheckUSB triggers an immediate live check of the iPhone USB cable, CDC-NCM interface, and upstream Wi-Fi.
+func (s *Supervisor) CheckUSB(ctx context.Context) (control.StatusSnapshot, error) {
+	s.mu.Lock()
+	s.lastHealthCheck = time.Time{} // force fresh captive portal probe
+	s.mu.Unlock()
+	s.Reconcile(ctx)
+
+	// If idle (sharing toggled off), still refresh upstream Wi-Fi so the UI shows live readiness.
+	s.mu.RLock()
+	idle := s.state == "idle"
+	usbIf := s.usbStatus.InterfaceName
+	s.mu.RUnlock()
+	if idle {
+		if upSt, err := s.deps.Net.DetectUpstream(ctx, s.cfg.UpstreamInterface, usbIf); err == nil {
+			online, captive, msg := s.deps.Net.ProbeInternet(ctx, s.cfg.CaptiveProbeURL)
+			upSt.Online = online
+			upSt.CaptivePortal = captive
+			upSt.ProbeMessage = msg
+			s.mu.Lock()
+			s.upstream = upSt
+			s.lastHealthCheck = time.Now()
+			s.mu.Unlock()
+		}
+	}
+	return s.Status(), nil
+}
+
 // Reconcile runs one iteration of hardware detection, sleep/wake recovery, and session management.
 func (s *Supervisor) Reconcile(ctx context.Context) {
 	now := time.Now()

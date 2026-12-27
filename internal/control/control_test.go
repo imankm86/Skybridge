@@ -30,6 +30,11 @@ func (h *stubHandler) SetMode(_ context.Context, m config.Mode) error {
 	return nil
 }
 func (h *stubHandler) SetAutoStart(v bool) { h.st.AutoStart = v }
+func (h *stubHandler) CheckUSB(context.Context) (StatusSnapshot, error) {
+	h.st.USB.USBConnected = true
+	h.st.USB.InterfaceName = "en7"
+	return h.st, nil
+}
 func (h *stubHandler) Doctor(context.Context) DoctorReport {
 	return DoctorReport{CheckedAt: time.Now(), Checks: []DoctorCheck{{Name: "usb", Status: "ok", Detail: "en7"}}}
 }
@@ -53,6 +58,11 @@ func TestControlServerClientRoundTrip(t *testing.T) {
 	st, err := cli.Start(ctx)
 	if err != nil || !st.Enabled || st.State != "active" {
 		t.Fatalf("Start failed: st=%+v err=%v", st, err)
+	}
+
+	st, err = cli.CheckUSB(ctx)
+	if err != nil || !st.USB.USBConnected || st.USB.InterfaceName != "en7" {
+		t.Fatalf("CheckUSB failed: st=%+v err=%v", st, err)
 	}
 
 	st, err = cli.SetMode(ctx, config.ModeBoth)
