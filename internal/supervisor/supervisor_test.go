@@ -1,0 +1,162 @@
+package supervisor
+
+import (
+	"context"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"skybridge/internal/config"
+	"skybridge/internal/netif"
+	"skybridge/internal/pf"
+	"skybridge/internal/usb"
+)
+
+type fakeUSB struct {
+	mu     sync.Mutex
+	status usb.DeviceStatus
+}
+
+func (f *fakeUSB) Detect(context.Context) (usb.DeviceStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status, nil
+}
+func (f *fakeUSB) ActivateTetheredMode(context.Context) error { return nil }
+
+type fakeNet struct {
+	mu       sync.Mutex
+	upstream netif.UpstreamState
+	online   bool
+	captive  bool
+	counters netif.Counters
+	cleared  int
+}
+
+func (f *fakeNet) DetectUpstream(context.Context, string, string) (netif.UpstreamState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.upstream, nil
+}
+func (f *fakeNet) ConfigureUSBInterface(context.Context, string, netip.Addr, netip.Addr) error {
+	return nil
+}
+func (f *fakeNet) ClearUSBInterface(context.Context, string, netip.Addr) error {
+	f.mu.Lock()
+	f.cleared++
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeNet) ReadCounters(context.Context, string) (netif.Counters, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.counters, nil
+}
+func (f *fakeNet) ProbeInternet(context.Context, string) (bool, bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.online, f.captive, "ok"
+}
+
+type fakePF struct {
+	mu        sync.Mutex
+	active    bool
+	applies   int
+	teardowns int
+	lastSpec  pf.RuleSpec
+}
+
+func (f *fakePF) Apply(_ context.Context, spec pf.RuleSpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.active = true
+	f.applies++
+	f.lastSpec = spec
+	return nil
+}
+func (f *fakePF) Teardown(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.active = false
+	f.teardowns++
+	return nil
+}
+func (f *fakePF) Active() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active
+}
+
+type fakeDNS struct{}
+
+func (fakeDNS) Upstreams(context.Context) ([]string, error) { return []string{"172.19.0.1:53"}, nil }
+
+func TestSupervisorLifecycleAndRecovery(t *testing.T) {
+	cfg := config.Default()
+	cfg.PollInterval = time.Second
+
+	fu := &fakeUSB{status: usb.DeviceStatus{USBConnected: true, InterfaceName: "en7", HardwarePort: "iPhone USB"}}
+	fn := &fakeNet{
+		upstream: netif.UpstreamState{Interface: "en0", IPv4: "172.19.0.42", Gateway: "172.19.0.1"},
+		online:   true,
+	}
+	fp := &fakePF{}
+
+	sup := New(cfg, Deps{
+		USB:          fu,
+		Net:          fn,
+		PF:           fp,
+		DNSResolver:  fakeDNS{},
+		DisablePorts: true,
+	})
+
+	ctx := context.Background()
+
+	// Default autoStart=false -> stays idle even with iPhone connected.
+	sup.Reconcile(ctx)
+	if st := sup.Status(); st.State != "idle" || fp.Active() {
+		t.Fatalf("expected idle before StartSharing, got %+v", st)
+	}
+
+	// User enables sharing -> transitions to active & applies pf NAT + TTL scrub.
+	if err := sup.StartSharing(ctx); err != nil {
+		t.Fatalf("StartSharing: %v", err)
+	}
+	st := sup.Status()
+	if st.State != "active" || !fp.Active() || fp.lastSpec.MinTTL != 65 {
+		t.Fatalf("expected active with min-ttl 65, got state=%s pfActive=%v spec=%+v", st.State, fp.Active(), fp.lastSpec)
+	}
+
+	// Switch mode to proxy -> re-applies pf in proxy-only mode.
+	if err := sup.SetMode(ctx, config.ModeProxy); err != nil {
+		t.Fatalf("SetMode: %v", err)
+	}
+	if fp.lastSpec.Mode != config.ModeProxy || fp.applies < 2 {
+		t.Fatalf("expected pf re-apply in proxy mode, applies=%d mode=%s", fp.applies, fp.lastSpec.Mode)
+	}
+
+	// Simulate iPhone unplug -> cleanly tears down pf and transitions to waiting_usb.
+	fu.mu.Lock()
+	fu.status = usb.DeviceStatus{USBConnected: false}
+	fu.mu.Unlock()
+	sup.Reconcile(ctx)
+	if st := sup.Status(); st.State != "waiting_usb" || fp.Active() {
+		t.Fatalf("expected waiting_usb and inactive pf on unplug, got state=%s pf=%v", st.State, fp.Active())
+	}
+
+	// Simulate Personal Hotspot conflict on replug -> conflict state.
+	fu.mu.Lock()
+	fu.status = usb.DeviceStatus{USBConnected: true, InterfaceName: "en7", HotspotConflict: true, ExistingIPv4: "172.20.10.2"}
+	fu.mu.Unlock()
+	sup.Reconcile(ctx)
+	if st := sup.Status(); st.State != "conflict" {
+		t.Fatalf("expected conflict state when hotspot is on, got %s", st.State)
+	}
+
+	// Doctor report should surface the conflict cleanly.
+	doc := sup.Doctor(ctx)
+	if len(doc.Checks) == 0 || doc.Checks[0].Status != "fail" {
+		t.Fatalf("expected doctor fail check on hotspot conflict, got %+v", doc.Checks)
+	}
+}

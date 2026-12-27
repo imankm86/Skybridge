@@ -1,0 +1,654 @@
+package supervisor
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"sync"
+	"time"
+
+	"skybridge/internal/config"
+	"skybridge/internal/control"
+	"skybridge/internal/dhcp"
+	"skybridge/internal/dns"
+	"skybridge/internal/netif"
+	"skybridge/internal/pf"
+	"skybridge/internal/proxy"
+	"skybridge/internal/usb"
+)
+
+// USBDetector abstracts internal/usb.Detector for testing.
+type USBDetector interface {
+	Detect(ctx context.Context) (usb.DeviceStatus, error)
+	ActivateTetheredMode(ctx context.Context) error
+}
+
+// NetManager abstracts internal/netif.Manager for testing.
+type NetManager interface {
+	DetectUpstream(ctx context.Context, overrideIface, excludeIface string) (netif.UpstreamState, error)
+	ConfigureUSBInterface(ctx context.Context, iface string, hostIP, mask netip.Addr) error
+	ClearUSBInterface(ctx context.Context, iface string, hostIP netip.Addr) error
+	ReadCounters(ctx context.Context, iface string) (netif.Counters, error)
+	ProbeInternet(ctx context.Context, probeURL string) (online bool, captive bool, msg string)
+}
+
+// PFManager abstracts internal/pf.Manager for testing.
+type PFManager interface {
+	Apply(ctx context.Context, spec pf.RuleSpec) error
+	Teardown(ctx context.Context) error
+	Active() bool
+}
+
+// ServiceRunner abstracts a long-running background network service (DHCP/DNS/Proxy).
+type ServiceRunner interface {
+	Start(ctx context.Context) error
+	Stop()
+}
+
+// Deps allows injecting real or fake platform dependencies.
+type Deps struct {
+	USB          USBDetector
+	Net          NetManager
+	PF           PFManager
+	DNSResolver  dns.UpstreamResolver
+	DisablePorts bool // Used in unit tests to skip binding privileged ports 53/67
+}
+
+// Supervisor manages the SkyBridge state machine, services, sleep/wake recovery, and telemetry.
+type Supervisor struct {
+	cfg  config.Config
+	deps Deps
+
+	mu              sync.RWMutex
+	state           string
+	enabled         bool
+	autoStart       bool
+	mode            config.Mode
+	usbStatus       usb.DeviceStatus
+	upstream        netif.UpstreamState
+	activeUSB       string
+	activeUpstream  string
+	lastError       string
+	startedAt       *time.Time
+	lastPollWall    time.Time
+	lastHealthCheck time.Time
+
+	baseCounters    netif.Counters
+	prevCounters    netif.Counters
+	prevCounterTime time.Time
+	hasBaseCounters bool
+	sessionBytesIn  uint64
+	sessionBytesOut uint64
+	rateInBPS       float64
+	rateOutBPS      float64
+
+	sessionCancel context.CancelFunc
+	dhcpSrv       *dhcp.Server
+	dnsSrv        *dns.Forwarder
+	proxySrv      *proxy.Server
+
+	logMu sync.Mutex
+	logs  []string
+}
+
+// New creates a Supervisor with the given config and dependencies.
+func New(cfg config.Config, deps Deps) *Supervisor {
+	if deps.USB == nil {
+		deps.USB = usb.NewDetector(cfg.USBInterface)
+	}
+	if deps.Net == nil {
+		deps.Net = netif.NewManager()
+	}
+	if deps.PF == nil {
+		deps.PF = pf.NewManager(cfg.PFAnchor)
+	}
+	if deps.DNSResolver == nil {
+		deps.DNSResolver = dns.ScutilResolver{ExcludeIP: cfg.HostIP.String()}
+	}
+
+	return &Supervisor{
+		cfg:       cfg,
+		deps:      deps,
+		state:     "idle",
+		autoStart: cfg.AutoStart,
+		mode:      cfg.Mode,
+		logs:      make([]string, 0, 200),
+	}
+}
+
+// Run starts the main supervisor reconciliation loop until ctx is canceled.
+func (s *Supervisor) Run(ctx context.Context) {
+	s.logf("skybridged started (mode=%s auto_start=%v subnet=%s)", s.mode, s.autoStart, s.cfg.SubnetCIDR)
+	s.mu.Lock()
+	s.lastPollWall = time.Now()
+	s.mu.Unlock()
+
+	s.Reconcile(ctx)
+
+	ticker := time.NewTicker(s.cfg.PollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			_ = s.Shutdown(context.Background())
+			return
+		case <-ticker.C:
+			s.Reconcile(ctx)
+		}
+	}
+}
+
+// Shutdown cleanly tears down all running services, pf rules, and USB IP configuration.
+func (s *Supervisor) Shutdown(ctx context.Context) error {
+	s.logf("shutting down skybridged")
+	s.mu.Lock()
+	s.enabled = false
+	s.mu.Unlock()
+	return s.teardownSession(ctx, "idle")
+}
+
+// StartSharing enables internet sharing and immediately reconciles.
+func (s *Supervisor) StartSharing(ctx context.Context) error {
+	s.mu.Lock()
+	s.enabled = true
+	s.lastError = ""
+	s.mu.Unlock()
+	s.logf("sharing enabled by user")
+	s.Reconcile(ctx)
+	return nil
+}
+
+// StopSharing disables internet sharing and cleanly tears down rules/services.
+func (s *Supervisor) StopSharing(ctx context.Context) error {
+	s.mu.Lock()
+	s.enabled = false
+	s.mu.Unlock()
+	s.logf("sharing disabled by user")
+	return s.teardownSession(ctx, "idle")
+}
+
+// SetMode switches between nat, proxy, and both; reapplies live if currently active.
+func (s *Supervisor) SetMode(ctx context.Context, mode config.Mode) error {
+	if !mode.Valid() {
+		return fmt.Errorf("invalid mode %q", mode)
+	}
+	s.mu.Lock()
+	prev := s.mode
+	s.mode = mode
+	wasActive := s.state == "active"
+	s.mu.Unlock()
+
+	s.logf("mode changed: %s -> %s", prev, mode)
+	if wasActive {
+		_ = s.teardownSession(ctx, "recovering")
+		s.Reconcile(ctx)
+	}
+	return nil
+}
+
+// SetAutoStart enables or disables automatic sharing whenever an iPhone is plugged in.
+func (s *Supervisor) SetAutoStart(enabled bool) {
+	s.mu.Lock()
+	s.autoStart = enabled
+	s.mu.Unlock()
+	s.logf("auto_start set to %v", enabled)
+}
+
+// Reconcile runs one iteration of hardware detection, sleep/wake recovery, and session management.
+func (s *Supervisor) Reconcile(ctx context.Context) {
+	now := time.Now()
+
+	// Detect macOS sleep/wake via wall-clock gap much larger than PollInterval.
+	s.mu.Lock()
+	gap := now.Sub(s.lastPollWall)
+	s.lastPollWall = now
+	wasActive := s.state == "active"
+	s.mu.Unlock()
+
+	if wasActive && s.cfg.PollInterval > 0 && gap > s.cfg.PollInterval*5 && gap > 15*time.Second {
+		s.logf("sleep/wake detected (gap=%s); resetting session for clean recovery", gap.Round(time.Second))
+		_ = s.teardownSession(ctx, "recovering")
+	}
+
+	usbSt, usbErr := s.deps.USB.Detect(ctx)
+	s.mu.Lock()
+	s.usbStatus = usbSt
+	enabled := s.enabled
+	autoStart := s.autoStart
+	s.mu.Unlock()
+
+	if usbErr != nil {
+		s.setError(fmt.Sprintf("usb detect: %v", usbErr))
+	}
+
+	// Determine whether sharing should be active right now.
+	shouldRun := enabled || (autoStart && usbSt.USBConnected)
+	if !shouldRun {
+		if s.currentState() != "idle" {
+			_ = s.teardownSession(ctx, "idle")
+		}
+		return
+	}
+
+	if !usbSt.USBConnected {
+		if s.currentState() == "active" {
+			s.logf("iPhone unplugged; tearing down active session")
+			_ = s.teardownSession(ctx, "waiting_usb")
+		} else {
+			s.setState("waiting_usb")
+		}
+		return
+	}
+
+	if usbSt.HotspotConflict {
+		s.setError("iPhone Personal Hotspot is ON (172.20.10.x); turn OFF Personal Hotspot on iPhone")
+		if s.currentState() == "active" {
+			_ = s.teardownSession(ctx, "conflict")
+		} else {
+			s.setState("conflict")
+		}
+		return
+	}
+
+	if usbSt.NeedsCDCActivation || usbSt.InterfaceName == "" {
+		s.setState("activating_usb")
+		s.logf("iPhone detected on USB without CDC-NCM interface; triggering tethered mode")
+		if err := s.deps.USB.ActivateTetheredMode(ctx); err != nil {
+			s.setError(fmt.Sprintf("CDC-NCM activation pending (%v); ensure iPhone is unlocked & trusted", err))
+		}
+		return
+	}
+
+	upSt, upErr := s.deps.Net.DetectUpstream(ctx, s.cfg.UpstreamInterface, usbSt.InterfaceName)
+	if upErr != nil {
+		s.setError(fmt.Sprintf("upstream route: %v", upErr))
+		if s.currentState() == "active" {
+			_ = s.teardownSession(ctx, "waiting_upstream")
+		} else {
+			s.setState("waiting_upstream")
+		}
+		return
+	}
+
+	// Periodic internet/captive-portal probe (not every 2s poll).
+	s.mu.RLock()
+	needProbe := now.Sub(s.lastHealthCheck) >= s.cfg.HealthInterval || s.lastHealthCheck.IsZero()
+	prevUp := s.upstream
+	s.mu.RUnlock()
+
+	if needProbe {
+		online, captive, msg := s.deps.Net.ProbeInternet(ctx, s.cfg.CaptiveProbeURL)
+		upSt.Online = online
+		upSt.CaptivePortal = captive
+		upSt.ProbeMessage = msg
+		s.mu.Lock()
+		s.lastHealthCheck = now
+		s.upstream = upSt
+		s.mu.Unlock()
+	} else {
+		upSt.Online = prevUp.Online
+		upSt.CaptivePortal = prevUp.CaptivePortal
+		upSt.ProbeMessage = prevUp.ProbeMessage
+		s.mu.Lock()
+		s.upstream = upSt
+		s.mu.Unlock()
+	}
+
+	// Check if already active on the exact same interfaces.
+	s.mu.RLock()
+	sameSession := s.state == "active" && s.activeUSB == usbSt.InterfaceName && s.activeUpstream == upSt.Interface
+	s.mu.RUnlock()
+
+	if sameSession {
+		s.updateCounters(ctx, usbSt.InterfaceName, now)
+		return
+	}
+
+	// Interfaces changed or starting fresh.
+	if s.currentState() == "active" {
+		s.logf("interface change detected (%s/%s -> %s/%s); re-arming", s.activeUSB, s.activeUpstream, usbSt.InterfaceName, upSt.Interface)
+		_ = s.teardownSession(ctx, "attaching")
+	}
+	if err := s.startSession(ctx, usbSt.InterfaceName, upSt.Interface); err != nil {
+		s.setError(err.Error())
+		s.logf("failed to start session: %v", err)
+		_ = s.teardownSession(ctx, "error")
+	}
+}
+
+func (s *Supervisor) startSession(ctx context.Context, usbIface, upstreamIface string) error {
+	s.setState("attaching")
+	s.mu.RLock()
+	mode := s.mode
+	s.mu.RUnlock()
+
+	if err := s.deps.Net.ConfigureUSBInterface(ctx, usbIface, s.cfg.HostIP, s.cfg.SubnetMask); err != nil {
+		return err
+	}
+
+	if err := s.deps.PF.Apply(ctx, pf.RuleSpec{
+		Anchor:            s.cfg.PFAnchor,
+		USBInterface:      usbIface,
+		UpstreamInterface: upstreamIface,
+		SubnetCIDR:        s.cfg.SubnetCIDR,
+		HostIP:            s.cfg.HostIP.String(),
+		MinTTL:            s.cfg.MinTTL,
+		Mode:              mode,
+	}); err != nil {
+		return err
+	}
+
+	sessCtx, cancel := context.WithCancel(context.Background())
+
+	var dhcpSrv *dhcp.Server
+	var dnsSrv *dns.Forwarder
+	var proxySrv *proxy.Server
+
+	if !s.deps.DisablePorts {
+		wpadURL := ""
+		if mode == config.ModeProxy || mode == config.ModeBoth {
+			wpadURL = s.cfg.WPADURL()
+		}
+
+		dhcpSrv = dhcp.NewServer(dhcp.Options{
+			Interface:     usbIface,
+			ListenAddr:    "0.0.0.0:67",
+			ServerIP:      s.cfg.HostIP,
+			ClientIP:      s.cfg.ClientIP,
+			SubnetMask:    s.cfg.SubnetMask,
+			LeaseDuration: s.cfg.LeaseDuration,
+			WPADURL:       wpadURL,
+			OnLease: func(l dhcp.Lease) {
+				s.logf("DHCP lease granted: %s -> %s (%s)", l.MAC, l.IP, l.Hostname)
+			},
+		})
+		go func() {
+			if err := dhcpSrv.Start(sessCtx); err != nil {
+				s.logf("dhcp server exited: %v", err)
+			}
+		}()
+
+		dnsSrv = dns.NewForwarder(dns.Options{
+			ListenAddr: fmt.Sprintf("%s:%d", s.cfg.HostIP.String(), s.cfg.DNSListenPort),
+			Resolver:   s.deps.DNSResolver,
+		})
+		go func() {
+			if err := dnsSrv.Start(sessCtx); err != nil {
+				s.logf("dns forwarder exited: %v", err)
+			}
+		}()
+
+		if mode == config.ModeProxy || mode == config.ModeBoth {
+			proxySrv = proxy.NewServer(proxy.Options{
+				ProxyListenAddr: fmt.Sprintf("%s:%d", s.cfg.HostIP.String(), s.cfg.ProxyListenPort),
+				WPADListenAddr:  fmt.Sprintf("%s:%d", s.cfg.HostIP.String(), s.cfg.WPADListenPort),
+				ProxyHost:       s.cfg.HostIP.String(),
+				ProxyPort:       s.cfg.ProxyListenPort,
+			})
+			go func() {
+				if err := proxySrv.Start(sessCtx); err != nil {
+					s.logf("proxy server exited: %v", err)
+				}
+			}()
+		}
+	}
+
+	now := time.Now()
+	s.mu.Lock()
+	s.sessionCancel = cancel
+	s.dhcpSrv = dhcpSrv
+	s.dnsSrv = dnsSrv
+	s.proxySrv = proxySrv
+	s.activeUSB = usbIface
+	s.activeUpstream = upstreamIface
+	s.state = "active"
+	s.lastError = ""
+	s.startedAt = &now
+	s.hasBaseCounters = false
+	s.sessionBytesIn = 0
+	s.sessionBytesOut = 0
+	s.rateInBPS = 0
+	s.rateOutBPS = 0
+	s.mu.Unlock()
+
+	s.logf("session ACTIVE: usb=%s (%s -> %s) upstream=%s mode=%s ttl_scrub=%d",
+		usbIface, s.cfg.HostIP, s.cfg.ClientIP, upstreamIface, mode, s.cfg.MinTTL)
+	return nil
+}
+
+func (s *Supervisor) teardownSession(ctx context.Context, nextState string) error {
+	s.mu.Lock()
+	cancel := s.sessionCancel
+	s.sessionCancel = nil
+	dhcpSrv := s.dhcpSrv
+	dnsSrv := s.dnsSrv
+	proxySrv := s.proxySrv
+	s.dhcpSrv = nil
+	s.dnsSrv = nil
+	s.proxySrv = nil
+	usbIf := s.activeUSB
+	s.activeUSB = ""
+	s.activeUpstream = ""
+	s.startedAt = nil
+	s.rateInBPS = 0
+	s.rateOutBPS = 0
+	s.state = nextState
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if dhcpSrv != nil {
+		_ = dhcpSrv.Stop()
+	}
+	if dnsSrv != nil {
+		dnsSrv.Stop()
+	}
+	if proxySrv != nil {
+		proxySrv.Stop()
+	}
+
+	var pfErr error
+	if s.deps.PF.Active() {
+		pfErr = s.deps.PF.Teardown(ctx)
+	}
+	if usbIf != "" {
+		_ = s.deps.Net.ClearUSBInterface(ctx, usbIf, s.cfg.HostIP)
+	}
+	return pfErr
+}
+
+func (s *Supervisor) updateCounters(ctx context.Context, usbIface string, now time.Time) {
+	c, err := s.deps.Net.ReadCounters(ctx, usbIface)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasBaseCounters {
+		s.baseCounters = c
+		s.prevCounters = c
+		s.prevCounterTime = now
+		s.hasBaseCounters = true
+		return
+	}
+	if c.BytesIn >= s.baseCounters.BytesIn {
+		s.sessionBytesIn = c.BytesIn - s.baseCounters.BytesIn
+	}
+	if c.BytesOut >= s.baseCounters.BytesOut {
+		s.sessionBytesOut = c.BytesOut - s.baseCounters.BytesOut
+	}
+	dt := now.Sub(s.prevCounterTime).Seconds()
+	if dt > 0 {
+		if c.BytesIn >= s.prevCounters.BytesIn {
+			s.rateInBPS = float64(c.BytesIn-s.prevCounters.BytesIn) / dt
+		}
+		if c.BytesOut >= s.prevCounters.BytesOut {
+			s.rateOutBPS = float64(c.BytesOut-s.prevCounters.BytesOut) / dt
+		}
+	}
+	s.prevCounters = c
+	s.prevCounterTime = now
+}
+
+// Status returns a thread-safe snapshot for the CLI and Menu Bar UI.
+func (s *Supervisor) Status() control.StatusSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	snap := control.StatusSnapshot{
+		State:           s.state,
+		Enabled:         s.enabled,
+		AutoStart:       s.autoStart,
+		Mode:            s.mode,
+		HostIP:          s.cfg.HostIP.String(),
+		ClientIP:        s.cfg.ClientIP.String(),
+		USB:             s.usbStatus,
+		Upstream:        s.upstream,
+		PFActive:        s.deps.PF.Active(),
+		SessionBytesIn:  s.sessionBytesIn,
+		SessionBytesOut: s.sessionBytesOut,
+		RateInBPS:       s.rateInBPS,
+		RateOutBPS:      s.rateOutBPS,
+		LastError:       s.lastError,
+		UpdatedAt:       time.Now(),
+	}
+	if s.startedAt != nil {
+		t := *s.startedAt
+		snap.StartedAt = &t
+	}
+	if s.mode == config.ModeProxy || s.mode == config.ModeBoth {
+		snap.ProxyAddr = fmt.Sprintf("%s:%d", s.cfg.HostIP.String(), s.cfg.ProxyListenPort)
+		snap.WPADURL = s.cfg.WPADURL()
+	}
+	if s.dhcpSrv != nil {
+		if l, ok := s.dhcpSrv.Lease(); ok {
+			snap.Lease = &l
+		}
+	}
+	if s.dnsSrv != nil {
+		snap.DNSUpstreams = s.dnsSrv.Upstreams()
+		snap.DNSQueries, snap.DNSCacheHits = s.dnsSrv.Stats()
+	}
+	if s.proxySrv != nil {
+		snap.ProxyStats = s.proxySrv.Stats()
+	}
+	return snap
+}
+
+// Doctor runs live diagnostics to help troubleshoot airline Wi-Fi or iPhone USB issues.
+func (s *Supervisor) Doctor(ctx context.Context) control.DoctorReport {
+	var checks []control.DoctorCheck
+
+	usbSt, err := s.deps.USB.Detect(ctx)
+	switch {
+	case err != nil:
+		checks = append(checks, control.DoctorCheck{
+			Name: "iPhone USB Link", Status: "fail", Detail: err.Error(),
+			Hint: "Run skybridged on macOS with a data-capable USB cable.",
+		})
+	case !usbSt.USBConnected:
+		checks = append(checks, control.DoctorCheck{
+			Name: "iPhone USB Link", Status: "warn", Detail: "No iPhone detected over USB",
+			Hint: "Plug in your iPhone with a data cable, unlock it, and tap 'Trust This Computer'.",
+		})
+	case usbSt.HotspotConflict:
+		checks = append(checks, control.DoctorCheck{
+			Name: "iPhone USB Link", Status: "fail", Detail: fmt.Sprintf("Personal Hotspot active on %s (%s)", usbSt.InterfaceName, usbSt.ExistingIPv4),
+			Hint: "On your iPhone go to Settings -> Personal Hotspot and turn OFF 'Allow Others to Join'.",
+		})
+	case usbSt.NeedsCDCActivation:
+		checks = append(checks, control.DoctorCheck{
+			Name: "iPhone USB Link", Status: "warn", Detail: "iPhone on USB bus, CDC-NCM Ethernet interface not yet active",
+			Hint: "Start sharing (`skybridge start`) or enable Content Caching -> Share Internet connection once.",
+		})
+	default:
+		checks = append(checks, control.DoctorCheck{
+			Name: "iPhone USB Link", Status: "ok", Detail: fmt.Sprintf("%s (%s)", usbSt.InterfaceName, usbSt.HardwarePort),
+		})
+	}
+
+	upSt, err := s.deps.Net.DetectUpstream(ctx, s.cfg.UpstreamInterface, usbSt.InterfaceName)
+	if err != nil {
+		checks = append(checks, control.DoctorCheck{
+			Name: "Upstream Wi-Fi", Status: "fail", Detail: err.Error(),
+			Hint: "Connect your MacBook to the airline Wi-Fi network.",
+		})
+	} else {
+		checks = append(checks, control.DoctorCheck{
+			Name: "Upstream Wi-Fi", Status: "ok", Detail: fmt.Sprintf("%s (IP %s, gw %s)", upSt.Interface, upSt.IPv4, upSt.Gateway),
+		})
+		online, captive, msg := s.deps.Net.ProbeInternet(ctx, s.cfg.CaptiveProbeURL)
+		switch {
+		case online:
+			checks = append(checks, control.DoctorCheck{Name: "Internet / Captive Portal", Status: "ok", Detail: "Online (no captive portal block)"})
+		case captive:
+			checks = append(checks, control.DoctorCheck{
+				Name: "Internet / Captive Portal", Status: "warn", Detail: msg,
+				Hint: "Complete the airline Wi-Fi sign-in/purchase page in your MacBook browser first.",
+			})
+		default:
+			checks = append(checks, control.DoctorCheck{
+				Name: "Internet / Captive Portal", Status: "fail", Detail: msg,
+				Hint: "Verify your MacBook has working internet access.",
+			})
+		}
+	}
+
+	if upstreams, err := s.deps.DNSResolver.Upstreams(ctx); err == nil && len(upstreams) > 0 {
+		checks = append(checks, control.DoctorCheck{
+			Name: "Upstream DNS", Status: "ok", Detail: fmt.Sprintf("%v", upstreams),
+		})
+	} else {
+		checks = append(checks, control.DoctorCheck{
+			Name: "Upstream DNS", Status: "warn", Detail: "No system IPv4 DNS resolvers detected; fallback DNS will be used",
+			Hint: "Airline Wi-Fi often requires DHCP-assigned DNS; reconnect Wi-Fi if lookups fail.",
+		})
+	}
+
+	pfStatus := "inactive"
+	if s.deps.PF.Active() {
+		pfStatus = fmt.Sprintf("active (anchor %s)", s.cfg.PFAnchor)
+	}
+	checks = append(checks, control.DoctorCheck{Name: "macOS pf NAT/TTL Anchor", Status: "ok", Detail: pfStatus})
+
+	return control.DoctorReport{CheckedAt: time.Now(), Checks: checks}
+}
+
+// Logs returns a copy of the recent in-memory daemon log ring buffer.
+func (s *Supervisor) Logs() []string {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	out := make([]string, len(s.logs))
+	copy(out, s.logs)
+	return out
+}
+
+func (s *Supervisor) currentState() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state
+}
+
+func (s *Supervisor) setState(st string) {
+	s.mu.Lock()
+	s.state = st
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) setError(msg string) {
+	s.mu.Lock()
+	s.lastError = msg
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) logf(format string, args ...any) {
+	line := fmt.Sprintf("%s %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	s.logMu.Lock()
+	if len(s.logs) >= 200 {
+		s.logs = s.logs[1:]
+	}
+	s.logs = append(s.logs, line)
+	s.logMu.Unlock()
+}

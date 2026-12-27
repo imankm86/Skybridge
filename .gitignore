@@ -1,0 +1,9 @@
+# Build artifacts
+/dist/
+/menubar/.build/
+/menubar/.swiftpm/
+
+# macOS metadata
+.DS_Store
+*.swp
+*~
