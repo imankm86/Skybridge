@@ -37,19 +37,32 @@ type RuleSpec struct {
 	HostIP            string
 	MinTTL            int
 	Mode              config.Mode
+	TetheredScrubOnly bool // When Apple's native AssetCacheTetheratorService owns NAT, only apply egress TTL=64 scrub.
 }
 
 // RenderRules builds a clean, self-contained macOS pf anchor ruleset.
 func RenderRules(spec RuleSpec) (string, error) {
+	var b strings.Builder
+	b.WriteString("# Managed by skybridged — do not edit manually\n")
+
+	if spec.TetheredScrubOnly {
+		if spec.UpstreamInterface == "" {
+			return "", fmt.Errorf("upstream interface is required for TTL scrub")
+		}
+		ttl := spec.MinTTL
+		if ttl <= 0 || ttl == 65 {
+			ttl = 64
+		}
+		fmt.Fprintf(&b, "scrub out on %s all min-ttl %d\n", spec.UpstreamInterface, ttl)
+		return b.String(), nil
+	}
+
 	if spec.USBInterface == "" {
 		return "", fmt.Errorf("USB interface is required")
 	}
 	if spec.SubnetCIDR == "" {
 		return "", fmt.Errorf("subnet CIDR is required")
 	}
-
-	var b strings.Builder
-	b.WriteString("# Managed by skybridged — do not edit manually\n")
 
 	if spec.Mode == config.ModeNAT || spec.Mode == config.ModeBoth {
 		if spec.UpstreamInterface == "" {
@@ -109,7 +122,7 @@ func (m *Manager) Apply(ctx context.Context, spec RuleSpec) error {
 		return err
 	}
 
-	needForwarding := spec.Mode == config.ModeNAT || spec.Mode == config.ModeBoth
+	needForwarding := !spec.TetheredScrubOnly && (spec.Mode == config.ModeNAT || spec.Mode == config.ModeBoth)
 	if needForwarding {
 		if m.prevForwarding == "" {
 			if prev, err := m.Runner.Run(ctx, "", "sysctl", "-n", "net.inet.ip.forwarding"); err == nil {

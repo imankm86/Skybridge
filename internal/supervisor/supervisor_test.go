@@ -14,8 +14,10 @@ import (
 )
 
 type fakeUSB struct {
-	mu     sync.Mutex
-	status usb.DeviceStatus
+	mu       sync.Mutex
+	status   usb.DeviceStatus
+	enables  int
+	disables int
 }
 
 func (f *fakeUSB) Detect(context.Context) (usb.DeviceStatus, error) {
@@ -23,7 +25,21 @@ func (f *fakeUSB) Detect(context.Context) (usb.DeviceStatus, error) {
 	defer f.mu.Unlock()
 	return f.status, nil
 }
-func (f *fakeUSB) ActivateTetheredMode(context.Context) error { return nil }
+func (f *fakeUSB) EnableTether(context.Context) error {
+	f.mu.Lock()
+	f.enables++
+	f.status.Tether.Active = true
+	f.status.NeedsCDCActivation = false
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeUSB) DisableTether(context.Context) error {
+	f.mu.Lock()
+	f.disables++
+	f.status.Tether.Active = false
+	f.mu.Unlock()
+	return nil
+}
 
 type fakeNet struct {
 	mu       sync.Mutex
@@ -158,5 +174,32 @@ func TestSupervisorLifecycleAndRecovery(t *testing.T) {
 	doc := sup.Doctor(ctx)
 	if len(doc.Checks) == 0 || doc.Checks[0].Status != "fail" {
 		t.Fatalf("expected doctor fail check on hotspot conflict, got %+v", doc.Checks)
+	}
+}
+
+func TestSupervisorNativeTetheratorFlow(t *testing.T) {
+	cfg := config.Default()
+	fu := &fakeUSB{status: usb.DeviceStatus{USBConnected: true, NeedsCDCActivation: true}}
+	fn := &fakeNet{
+		upstream: netif.UpstreamState{Interface: "en0", IPv4: "192.168.8.166", Gateway: "192.168.8.1"},
+		online:   true,
+	}
+	fp := &fakePF{}
+
+	sup := New(cfg, Deps{USB: fu, Net: fn, PF: fp, DNSResolver: fakeDNS{}, DisablePorts: true})
+	ctx := context.Background()
+
+	if err := sup.StartSharing(ctx); err != nil {
+		t.Fatalf("StartSharing: %v", err)
+	}
+	if st := sup.Status(); st.State != "active" || fu.enables != 1 || !fp.lastSpec.TetheredScrubOnly {
+		t.Fatalf("expected active native tetherator with scrub-only pf, got state=%s enables=%d spec=%+v", st.State, fu.enables, fp.lastSpec)
+	}
+
+	if err := sup.StopSharing(ctx); err != nil {
+		t.Fatalf("StopSharing: %v", err)
+	}
+	if fu.disables != 1 || fp.Active() {
+		t.Fatalf("expected DisableTether and pf teardown, disables=%d pfActive=%v", fu.disables, fp.Active())
 	}
 }

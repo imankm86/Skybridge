@@ -73,6 +73,24 @@ func TestRenderRulesProxyOnly(t *testing.T) {
 	}
 }
 
+func TestRenderRulesTetheredScrubOnly(t *testing.T) {
+	rules, err := RenderRules(RuleSpec{
+		Anchor:            "com.apple/skybridge",
+		UpstreamInterface: "en0",
+		MinTTL:            65,
+		TetheredScrubOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("RenderRules tethered scrub failed: %v", err)
+	}
+	if !strings.Contains(rules, "scrub out on en0 all min-ttl 64") {
+		t.Fatalf("expected egress min-ttl 64 scrub rule:\n%s", rules)
+	}
+	if strings.Contains(rules, "nat on") {
+		t.Fatalf("tethered scrub-only must not duplicate nat:\n%s", rules)
+	}
+}
+
 func TestManagerApplyAndTeardown(t *testing.T) {
 	fr := &fakePFRunner{}
 	mgr := &Manager{Runner: fr, anchor: "com.apple/skybridge"}

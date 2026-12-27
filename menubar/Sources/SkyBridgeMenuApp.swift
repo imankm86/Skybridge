@@ -469,7 +469,7 @@ struct PopoverContentView: View {
             if let lease = st.lease {
                 return "iPhone online at \(lease.ip)"
             }
-            return "Active on \(st.usb.interface_name ?? "USB") — waiting for iPhone"
+            return "Sharing via \(st.upstream.interface.isEmpty ? "Wi-Fi" : st.upstream.interface) (TTL=64)"
         }
         if let err = st.last_error, !err.isEmpty {
             return err
@@ -541,30 +541,30 @@ struct PopoverContentView: View {
     private var usbDotColor: Color {
         if let st = store.status {
             if st.usb.hotspot_conflict { return .red }
-            if st.usb.usb_connected && !(st.usb.interface_name ?? "").isEmpty { return .green }
-            if st.usb.usb_connected { return .orange }
+            if st.usb.usb_connected { return .green }
             return .gray
         }
         if store.localUSB.hotspotConflict { return .red }
-        if store.localUSB.connected && !store.localUSB.interfaceName.isEmpty { return .green }
-        if store.localUSB.connected { return .orange }
+        if store.localUSB.connected { return .green }
         return .gray
     }
 
     private var usbTitle: String {
         if let st = store.status {
             if st.usb.hotspot_conflict { return "Personal Hotspot Conflict" }
-            if st.usb.usb_connected, let dev = st.usb.interface_name, !dev.isEmpty {
-                return "iPhone Connected (\(dev))"
+            if st.usb.usb_connected {
+                if st.state == "active" {
+                    return "iPhone Tethered (USB)"
+                }
+                if let dev = st.usb.interface_name, !dev.isEmpty {
+                    return "iPhone Connected (\(dev))"
+                }
+                return "iPhone Connected (USB)"
             }
-            if st.usb.usb_connected { return "iPhone Plugged In (USB)" }
             return "No iPhone Detected"
         }
         if store.localUSB.hotspotConflict { return "Personal Hotspot Conflict" }
-        if store.localUSB.connected && !store.localUSB.interfaceName.isEmpty {
-            return "iPhone Connected (\(store.localUSB.interfaceName))"
-        }
-        if store.localUSB.connected { return "iPhone Plugged In (USB)" }
+        if store.localUSB.connected { return "iPhone Connected (USB)" }
         return "No iPhone Detected"
     }
 
@@ -576,11 +576,11 @@ struct PopoverContentView: View {
             if let lease = st.lease {
                 return "IP \(lease.ip) · \(lease.hostname ?? "iPhone Ethernet")"
             }
-            if st.usb.usb_connected && !(st.usb.interface_name ?? "").isEmpty {
-                return "USB Ethernet ready (Airplane Mode works)"
-            }
             if st.usb.usb_connected {
-                return "Unlock iPhone & tap Trust This Computer"
+                if st.state == "active" {
+                    return "Internet shared over USB (Airplane Mode works)"
+                }
+                return "Cable ready — flip Share Flight Wi-Fi ON"
             }
             return "Plug in with a data-capable USB cable"
         }

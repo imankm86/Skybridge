@@ -20,7 +20,8 @@ import (
 // USBDetector abstracts internal/usb.Detector for testing.
 type USBDetector interface {
 	Detect(ctx context.Context) (usb.DeviceStatus, error)
-	ActivateTetheredMode(ctx context.Context) error
+	EnableTether(ctx context.Context) error
+	DisableTether(ctx context.Context) error
 }
 
 // NetManager abstracts internal/netif.Manager for testing.
@@ -59,19 +60,20 @@ type Supervisor struct {
 	cfg  config.Config
 	deps Deps
 
-	mu              sync.RWMutex
-	state           string
-	enabled         bool
-	autoStart       bool
-	mode            config.Mode
-	usbStatus       usb.DeviceStatus
-	upstream        netif.UpstreamState
-	activeUSB       string
-	activeUpstream  string
-	lastError       string
-	startedAt       *time.Time
-	lastPollWall    time.Time
-	lastHealthCheck time.Time
+	mu                 sync.RWMutex
+	state              string
+	enabled            bool
+	autoStart          bool
+	mode               config.Mode
+	usbStatus          usb.DeviceStatus
+	upstream           netif.UpstreamState
+	activeUSB          string
+	activeUpstream     string
+	nativeTetherActive bool
+	lastError          string
+	startedAt          *time.Time
+	lastPollWall       time.Time
+	lastHealthCheck    time.Time
 
 	baseCounters    netif.Counters
 	prevCounters    netif.Counters
@@ -278,15 +280,6 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 		return
 	}
 
-	if usbSt.NeedsCDCActivation || usbSt.InterfaceName == "" {
-		s.setState("activating_usb")
-		s.logf("iPhone detected on USB without CDC-NCM interface; triggering tethered mode")
-		if err := s.deps.USB.ActivateTetheredMode(ctx); err != nil {
-			s.setError(fmt.Sprintf("CDC-NCM activation pending (%v); ensure iPhone is unlocked & trusted", err))
-		}
-		return
-	}
-
 	upSt, upErr := s.deps.Net.DetectUpstream(ctx, s.cfg.UpstreamInterface, usbSt.InterfaceName)
 	if upErr != nil {
 		s.setError(fmt.Sprintf("upstream route: %v", upErr))
@@ -322,13 +315,20 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 		s.mu.Unlock()
 	}
 
-	// Check if already active on the exact same interfaces.
+	useNativeTether := usbSt.NeedsCDCActivation || usbSt.Tether.Active || usbSt.InterfaceName == "" || usbSt.InterfaceName == "bridge100" || usbSt.InterfaceName == "bridge101"
+
+	// Check if already active on the exact same interfaces/mode.
 	s.mu.RLock()
-	sameSession := s.state == "active" && s.activeUSB == usbSt.InterfaceName && s.activeUpstream == upSt.Interface
+	sameSession := s.state == "active" && s.activeUpstream == upSt.Interface &&
+		((useNativeTether && s.nativeTetherActive) || (!useNativeTether && !s.nativeTetherActive && s.activeUSB == usbSt.InterfaceName))
+	counterIf := s.activeUSB
 	s.mu.RUnlock()
 
 	if sameSession {
-		s.updateCounters(ctx, usbSt.InterfaceName, now)
+		if usbSt.InterfaceName != "" {
+			counterIf = usbSt.InterfaceName
+		}
+		s.updateCounters(ctx, counterIf, now)
 		return
 	}
 
@@ -337,11 +337,82 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 		s.logf("interface change detected (%s/%s -> %s/%s); re-arming", s.activeUSB, s.activeUpstream, usbSt.InterfaceName, upSt.Interface)
 		_ = s.teardownSession(ctx, "attaching")
 	}
-	if err := s.startSession(ctx, usbSt.InterfaceName, upSt.Interface); err != nil {
-		s.setError(err.Error())
-		s.logf("failed to start session: %v", err)
+
+	var startErr error
+	if useNativeTether {
+		startErr = s.startNativeTetherSession(ctx, usbSt.InterfaceName, upSt.Interface)
+	} else {
+		startErr = s.startSession(ctx, usbSt.InterfaceName, upSt.Interface)
+	}
+	if startErr != nil {
+		s.setError(startErr.Error())
+		s.logf("failed to start session: %v", startErr)
 		_ = s.teardownSession(ctx, "error")
 	}
+}
+
+func (s *Supervisor) startNativeTetherSession(ctx context.Context, usbIface, upstreamIface string) error {
+	s.setState("attaching")
+	s.mu.RLock()
+	mode := s.mode
+	s.mu.RUnlock()
+
+	s.logf("enabling macOS native USB Tetherator (AssetCacheTetheratorUtil enable)...")
+	if err := s.deps.USB.EnableTether(ctx); err != nil {
+		return err
+	}
+
+	// Layer non-conflicting TTL=64 normalization on Wi-Fi egress so airline gateways see TTL=64.
+	if err := s.deps.PF.Apply(ctx, pf.RuleSpec{
+		Anchor:            s.cfg.PFAnchor,
+		UpstreamInterface: upstreamIface,
+		MinTTL:            64,
+		Mode:              mode,
+		TetheredScrubOnly: true,
+	}); err != nil {
+		s.logf("pf TTL scrub warning (tethering still active): %v", err)
+	}
+
+	sessCtx, cancel := context.WithCancel(context.Background())
+	var proxySrv *proxy.Server
+	if !s.deps.DisablePorts && (mode == config.ModeProxy || mode == config.ModeBoth) {
+		proxySrv = proxy.NewServer(proxy.Options{
+			ProxyListenAddr: fmt.Sprintf("0.0.0.0:%d", s.cfg.ProxyListenPort),
+			WPADListenAddr:  fmt.Sprintf("0.0.0.0:%d", s.cfg.WPADListenPort),
+			ProxyHost:       s.cfg.HostIP.String(),
+			ProxyPort:       s.cfg.ProxyListenPort,
+		})
+		go func() {
+			if err := proxySrv.Start(sessCtx); err != nil {
+				s.logf("proxy server exited: %v", err)
+			}
+		}()
+	}
+
+	if usbIface == "" {
+		usbIface = "bridge100"
+	}
+
+	now := time.Now()
+	s.mu.Lock()
+	s.sessionCancel = cancel
+	s.proxySrv = proxySrv
+	s.nativeTetherActive = true
+	s.activeUSB = usbIface
+	s.activeUpstream = upstreamIface
+	s.state = "active"
+	s.lastError = ""
+	s.startedAt = &now
+	s.hasBaseCounters = false
+	s.sessionBytesIn = 0
+	s.sessionBytesOut = 0
+	s.rateInBPS = 0
+	s.rateOutBPS = 0
+	s.mu.Unlock()
+
+	s.logf("session ACTIVE (macOS native USB Tetherator): bridge=%s upstream=%s ttl_scrub=64 mode=%s",
+		usbIface, upstreamIface, mode)
+	return nil
 }
 
 func (s *Supervisor) startSession(ctx context.Context, usbIface, upstreamIface string) error {
@@ -427,6 +498,7 @@ func (s *Supervisor) startSession(ctx context.Context, usbIface, upstreamIface s
 	s.dhcpSrv = dhcpSrv
 	s.dnsSrv = dnsSrv
 	s.proxySrv = proxySrv
+	s.nativeTetherActive = false
 	s.activeUSB = usbIface
 	s.activeUpstream = upstreamIface
 	s.state = "active"
@@ -454,6 +526,8 @@ func (s *Supervisor) teardownSession(ctx context.Context, nextState string) erro
 	s.dhcpSrv = nil
 	s.dnsSrv = nil
 	s.proxySrv = nil
+	wasNativeTether := s.nativeTetherActive
+	s.nativeTetherActive = false
 	usbIf := s.activeUSB
 	s.activeUSB = ""
 	s.activeUpstream = ""
@@ -480,7 +554,10 @@ func (s *Supervisor) teardownSession(ctx context.Context, nextState string) erro
 	if s.deps.PF.Active() {
 		pfErr = s.deps.PF.Teardown(ctx)
 	}
-	if usbIf != "" {
+	if wasNativeTether {
+		s.logf("disabling macOS native USB Tetherator")
+		_ = s.deps.USB.DisableTether(ctx)
+	} else if usbIf != "" {
 		_ = s.deps.Net.ClearUSBInterface(ctx, usbIf, s.cfg.HostIP)
 	}
 	return pfErr
@@ -587,8 +664,8 @@ func (s *Supervisor) Doctor(ctx context.Context) control.DoctorReport {
 		})
 	case usbSt.NeedsCDCActivation:
 		checks = append(checks, control.DoctorCheck{
-			Name: "iPhone USB Link", Status: "warn", Detail: "iPhone on USB bus, CDC-NCM Ethernet interface not yet active",
-			Hint: "Start sharing (`skybridge start`) or enable Content Caching -> Share Internet connection once.",
+			Name: "iPhone USB Link", Status: "ok", Detail: "iPhone connected over USB (ready for macOS Tetherator)",
+			Hint: "Toggle Share Flight Wi-Fi ON to activate USB Ethernet automatically.",
 		})
 	default:
 		checks = append(checks, control.DoctorCheck{
