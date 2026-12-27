@@ -20,18 +20,19 @@ fi
 PREBUILT_DIR="${ROOT_DIR}/dist/darwin-${GOARCH}"
 DAEMON_BIN="${PREBUILT_DIR}/skybridged"
 CLI_BIN="${PREBUILT_DIR}/skybridge"
-RELEASE_URL="https://github.com/imankm86/Skybridge/releases/latest/download/skybridge-darwin-${GOARCH}.tar.gz"
+PREBUILT_TAR="${ROOT_DIR}/prebuilt/skybridge-darwin-${GOARCH}.tar.gz"
 
 if [[ ! -x "${DAEMON_BIN}" || ! -x "${CLI_BIN}" ]]; then
   mkdir -p "${PREBUILT_DIR}"
-  echo "Downloading prebuilt macOS (${GOARCH}) binaries from GitHub Releases..."
-  if curl -fsSL "${RELEASE_URL}" | tar -xz -C "${PREBUILT_DIR}"; then
+  if [[ -f "${PREBUILT_TAR}" ]]; then
+    echo "Unpacking prebuilt macOS (${GOARCH}) binaries from ${PREBUILT_TAR}..."
+    tar -xzf "${PREBUILT_TAR}" -C "${PREBUILT_DIR}"
     chmod +x "${DAEMON_BIN}" "${CLI_BIN}"
   elif command -v go >/dev/null 2>&1; then
-    echo "Release download unavailable; building SkyBridge binaries for darwin/${GOARCH}..."
+    echo "Building SkyBridge binaries locally for darwin/${GOARCH}..."
     (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
   else
-    echo "error: could not download prebuilt binaries from ${RELEASE_URL} and 'go' is not installed."
+    echo "error: prebuilt binaries not found at ${PREBUILT_TAR} and 'go' is not installed."
     exit 1
   fi
 fi

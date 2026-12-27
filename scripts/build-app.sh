@@ -18,19 +18,19 @@ GOARCH="amd64"
 
 APP_DIR="${ROOT_DIR}/dist/SkyBridge.app"
 PREBUILT_DIR="${ROOT_DIR}/dist/darwin-${GOARCH}"
-RELEASE_URL="https://github.com/imankm86/Skybridge/releases/latest/download/skybridge-darwin-${GOARCH}.tar.gz"
+PREBUILT_TAR="${ROOT_DIR}/prebuilt/skybridge-darwin-${GOARCH}.tar.gz"
 
 if [[ ! -x "${PREBUILT_DIR}/skybridged" || ! -x "${PREBUILT_DIR}/skybridge" ]]; then
   mkdir -p "${PREBUILT_DIR}"
-  echo "Downloading prebuilt macOS (${GOARCH}) binaries from GitHub Releases..."
-  if curl -fsSL "${RELEASE_URL}" | tar -xz -C "${PREBUILT_DIR}"; then
+  if [[ -f "${PREBUILT_TAR}" ]]; then
+    echo "Unpacking prebuilt macOS (${GOARCH}) binaries from ${PREBUILT_TAR}..."
+    tar -xzf "${PREBUILT_TAR}" -C "${PREBUILT_DIR}"
     chmod +x "${PREBUILT_DIR}/skybridge" "${PREBUILT_DIR}/skybridged"
   elif command -v go >/dev/null 2>&1; then
-    echo "Release download unavailable; building Go binaries locally for darwin/${GOARCH}..."
+    echo "Building Go binaries locally for darwin/${GOARCH}..."
     (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
   else
-    echo "error: could not download prebuilt binaries from ${RELEASE_URL} and Go is not installed."
-    echo "       Check internet connectivity or install Go with: brew install go"
+    echo "error: prebuilt binaries not found at ${PREBUILT_TAR} and Go is not installed."
     exit 1
   fi
 fi
