@@ -175,17 +175,18 @@ final class BridgeStore: ObservableObject {
         isInstalling = true
         actionNotice = nil
         Task.detached { [weak self] in
+            guard let self else { return }
             let escaped = scriptPath.replacingOccurrences(of: "\"", with: "\\\"")
             let appleScript = "do shell script \"/bin/bash \\\"\(escaped)\\\"\" with administrator privileges"
             let (code, data) = Self.exec("/usr/bin/osascript", ["-e", appleScript])
             let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             await MainActor.run {
-                self?.isInstalling = false
+                self.isInstalling = false
                 if code == 0 {
-                    self?.actionNotice = "Background agent installed and running."
-                    self?.checkUSBNow()
+                    self.actionNotice = "Background agent installed and running."
+                    self.checkUSBNow()
                 } else {
-                    self?.actionNotice = output.isEmpty ? "Installation canceled." : output
+                    self.actionNotice = output.isEmpty ? "Installation canceled." : output
                 }
             }
         }
