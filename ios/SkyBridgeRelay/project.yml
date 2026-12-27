@@ -2,8 +2,8 @@ name: SkyBridgeRelay
 options:
   bundleIdPrefix: com.skybridge
   deploymentTarget:
-    iOS: "16.0"
-  xcodeVersion: "15.0"
+    iOS: "17.0"
+  xcodeVersion: "16.0"
 
 targets:
   SkyBridgeRelay:
@@ -19,6 +19,7 @@ targets:
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: SkyBridge Relay listens locally so your MacBook can connect over USB.
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.0"

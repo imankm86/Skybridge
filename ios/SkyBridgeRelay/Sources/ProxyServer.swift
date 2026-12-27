@@ -141,6 +141,7 @@ private final class ProxySession: @unchecked Sendable {
 
     private let lock = NSLock()
     private var closed = false
+    private var connectFinished = false
     private var buffer = Data()
 
     init(
@@ -427,11 +428,11 @@ private final class ProxySession: @unchecked Sendable {
         let remote = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         self.upstream = remote
 
-        var finished = false
-        let finishOnce: @Sendable (Bool) -> Void = { ok in
+        let finishOnce: @Sendable (Bool) -> Void = { [weak self] ok in
+            guard let self else { return }
             self.lock.lock()
-            let already = finished
-            finished = true
+            let already = self.connectFinished
+            self.connectFinished = true
             self.lock.unlock()
             if !already {
                 completion(ok)

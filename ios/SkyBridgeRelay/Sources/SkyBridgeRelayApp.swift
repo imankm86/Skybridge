@@ -40,11 +40,11 @@ struct RelayDashboardView: View {
                 .padding(.vertical, 20)
             }
         }
-        .onChange(of: server.isRunning) { running in
-            UIApplication.shared.isIdleTimerDisabled = running && keepScreenAwake
+        .onChange(of: server.isRunning) {
+            UIApplication.shared.isIdleTimerDisabled = server.isRunning && keepScreenAwake
         }
-        .onChange(of: keepScreenAwake) { awake in
-            UIApplication.shared.isIdleTimerDisabled = server.isRunning && awake
+        .onChange(of: keepScreenAwake) {
+            UIApplication.shared.isIdleTimerDisabled = server.isRunning && keepScreenAwake
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
