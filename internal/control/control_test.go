@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -41,7 +42,13 @@ func (h *stubHandler) Doctor(context.Context) DoctorReport {
 func (h *stubHandler) Logs() []string { return h.logs }
 
 func TestControlServerClientRoundTrip(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "skybridge.sock")
+	// macOS sockaddr_un.sun_path is limited to 104 bytes, which t.TempDir() can exceed under /var/folders.
+	dir, err := os.MkdirTemp("/tmp", "sb-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "s.sock")
 	stub := &stubHandler{
 		st:   StatusSnapshot{State: "idle", Mode: config.ModeNAT, HostIP: "10.188.0.1", ClientIP: "10.188.0.2"},
 		logs: []string{"booted"},

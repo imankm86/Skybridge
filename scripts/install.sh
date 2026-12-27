@@ -22,19 +22,17 @@ DAEMON_BIN="${PREBUILT_DIR}/skybridged"
 CLI_BIN="${PREBUILT_DIR}/skybridge"
 PREBUILT_TAR="${ROOT_DIR}/prebuilt/skybridge-darwin-${GOARCH}.tar.gz"
 
-if [[ ! -x "${DAEMON_BIN}" || ! -x "${CLI_BIN}" ]]; then
+if command -v go >/dev/null 2>&1; then
+  echo "Building SkyBridge binaries locally for darwin/${GOARCH}..."
+  (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
+elif [[ -f "${PREBUILT_TAR}" && ( ! -x "${DAEMON_BIN}" || ! -x "${CLI_BIN}" || "${PREBUILT_TAR}" -nt "${DAEMON_BIN}" || "${PREBUILT_TAR}" -nt "${CLI_BIN}" ) ]]; then
   mkdir -p "${PREBUILT_DIR}"
-  if [[ -f "${PREBUILT_TAR}" ]]; then
-    echo "Unpacking prebuilt macOS (${GOARCH}) binaries from ${PREBUILT_TAR}..."
-    tar -xzf "${PREBUILT_TAR}" -C "${PREBUILT_DIR}"
-    chmod +x "${DAEMON_BIN}" "${CLI_BIN}"
-  elif command -v go >/dev/null 2>&1; then
-    echo "Building SkyBridge binaries locally for darwin/${GOARCH}..."
-    (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
-  else
-    echo "error: prebuilt binaries not found at ${PREBUILT_TAR} and 'go' is not installed."
-    exit 1
-  fi
+  echo "Unpacking prebuilt macOS (${GOARCH}) binaries from ${PREBUILT_TAR}..."
+  tar -xzf "${PREBUILT_TAR}" -C "${PREBUILT_DIR}"
+  chmod +x "${DAEMON_BIN}" "${CLI_BIN}"
+elif [[ ! -x "${DAEMON_BIN}" || ! -x "${CLI_BIN}" ]]; then
+  echo "error: prebuilt binaries not found at ${PREBUILT_TAR} and 'go' is not installed."
+  exit 1
 fi
 
 echo "Installing binaries to /usr/local/bin (requires sudo)..."

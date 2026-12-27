@@ -202,6 +202,30 @@ func (m *Manager) LastRules() string {
 	return m.lastRules
 }
 
+// InspectRules queries the live kernel rules currently loaded in the anchor via `pfctl -a <anchor> -sr`.
+func (m *Manager) InspectRules(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	anchor := m.anchor
+	runner := m.Runner
+	m.mu.Unlock()
+	if anchor == "" {
+		return "", nil
+	}
+	out, err := runner.Run(ctx, "", "pfctl", "-a", anchor, "-sr")
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "No ALTQ") || strings.HasPrefix(line, "ALTQ") || strings.HasPrefix(line, "TRANSLATION") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "; "), nil
+}
+
 // ParsePFToken extracts the reference token number from macOS `pfctl -E` output.
 func ParsePFToken(output string) string {
 	for _, line := range strings.Split(output, "\n") {

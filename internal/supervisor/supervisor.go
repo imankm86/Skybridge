@@ -38,6 +38,7 @@ type PFManager interface {
 	Apply(ctx context.Context, spec pf.RuleSpec) error
 	Teardown(ctx context.Context) error
 	Active() bool
+	InspectRules(ctx context.Context) (string, error)
 }
 
 // ServiceRunner abstracts a long-running background network service (DHCP/DNS/Proxy).
@@ -242,10 +243,15 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 
 	usbSt, usbErr := s.deps.USB.Detect(ctx)
 	s.mu.Lock()
+	prevDeviceCount := s.usbStatus.DeviceCount
 	s.usbStatus = usbSt
 	enabled := s.enabled
 	autoStart := s.autoStart
 	s.mu.Unlock()
+
+	if wasActive && usbSt.DeviceCount != prevDeviceCount && usbSt.DeviceCount > 0 {
+		s.logf("connected iOS USB devices changed: %d -> %d (%v)", prevDeviceCount, usbSt.DeviceCount, usbSt.Devices)
+	}
 
 	if usbErr != nil {
 		s.setError(fmt.Sprintf("usb detect: %v", usbErr))
@@ -315,7 +321,7 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 		s.mu.Unlock()
 	}
 
-	useNativeTether := usbSt.NeedsCDCActivation || usbSt.Tether.Active || usbSt.InterfaceName == "" || usbSt.InterfaceName == "bridge100" || usbSt.InterfaceName == "bridge101"
+	useNativeTether := usbSt.NeedsCDCActivation || usbSt.Tether.Active || usbSt.DeviceCount > 1 || usbSt.InterfaceName == "" || usbSt.InterfaceName == "bridge100" || usbSt.InterfaceName == "bridge101"
 
 	// Check if already active on the exact same interfaces/mode.
 	s.mu.RLock()
@@ -376,10 +382,16 @@ func (s *Supervisor) startNativeTetherSession(ctx context.Context, usbIface, ups
 	sessCtx, cancel := context.WithCancel(context.Background())
 	var proxySrv *proxy.Server
 	if !s.deps.DisablePorts && (mode == config.ModeProxy || mode == config.ModeBoth) {
+		proxyHost := s.cfg.HostIP.String()
+		s.mu.RLock()
+		if s.usbStatus.ExistingIPv4 != "" && !s.usbStatus.HotspotConflict {
+			proxyHost = s.usbStatus.ExistingIPv4
+		}
+		s.mu.RUnlock()
 		proxySrv = proxy.NewServer(proxy.Options{
 			ProxyListenAddr: fmt.Sprintf("0.0.0.0:%d", s.cfg.ProxyListenPort),
 			WPADListenAddr:  fmt.Sprintf("0.0.0.0:%d", s.cfg.WPADListenPort),
-			ProxyHost:       s.cfg.HostIP.String(),
+			ProxyHost:       proxyHost,
 			ProxyPort:       s.cfg.ProxyListenPort,
 		})
 		go func() {
@@ -601,12 +613,17 @@ func (s *Supervisor) Status() control.StatusSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	hostIP := s.cfg.HostIP.String()
+	if s.nativeTetherActive && s.usbStatus.ExistingIPv4 != "" && !s.usbStatus.HotspotConflict {
+		hostIP = s.usbStatus.ExistingIPv4
+	}
+
 	snap := control.StatusSnapshot{
 		State:           s.state,
 		Enabled:         s.enabled,
 		AutoStart:       s.autoStart,
 		Mode:            s.mode,
-		HostIP:          s.cfg.HostIP.String(),
+		HostIP:          hostIP,
 		ClientIP:        s.cfg.ClientIP.String(),
 		USB:             s.usbStatus,
 		Upstream:        s.upstream,
@@ -623,8 +640,8 @@ func (s *Supervisor) Status() control.StatusSnapshot {
 		snap.StartedAt = &t
 	}
 	if s.mode == config.ModeProxy || s.mode == config.ModeBoth {
-		snap.ProxyAddr = fmt.Sprintf("%s:%d", s.cfg.HostIP.String(), s.cfg.ProxyListenPort)
-		snap.WPADURL = s.cfg.WPADURL()
+		snap.ProxyAddr = fmt.Sprintf("%s:%d", hostIP, s.cfg.ProxyListenPort)
+		snap.WPADURL = fmt.Sprintf("http://%s:%d/wpad.dat", hostIP, s.cfg.WPADListenPort)
 	}
 	if s.dhcpSrv != nil {
 		if l, ok := s.dhcpSrv.Lease(); ok {
@@ -663,13 +680,21 @@ func (s *Supervisor) Doctor(ctx context.Context) control.DoctorReport {
 			Hint: "On your iPhone go to Settings -> Personal Hotspot and turn OFF 'Allow Others to Join'.",
 		})
 	case usbSt.NeedsCDCActivation:
+		detail := "iPhone connected over USB (ready for macOS Tetherator)"
+		if usbSt.DeviceCount > 1 {
+			detail = fmt.Sprintf("%d iOS devices connected over USB (ready for macOS Tetherator)", usbSt.DeviceCount)
+		}
 		checks = append(checks, control.DoctorCheck{
-			Name: "iPhone USB Link", Status: "ok", Detail: "iPhone connected over USB (ready for macOS Tetherator)",
+			Name: "iPhone USB Link", Status: "ok", Detail: detail,
 			Hint: "Toggle Share Flight Wi-Fi ON to activate USB Ethernet automatically.",
 		})
 	default:
+		detail := fmt.Sprintf("%s (%s)", usbSt.InterfaceName, usbSt.HardwarePort)
+		if usbSt.DeviceCount > 1 {
+			detail = fmt.Sprintf("%d iOS devices on %s", usbSt.DeviceCount, usbSt.InterfaceName)
+		}
 		checks = append(checks, control.DoctorCheck{
-			Name: "iPhone USB Link", Status: "ok", Detail: fmt.Sprintf("%s (%s)", usbSt.InterfaceName, usbSt.HardwarePort),
+			Name: "iPhone USB Link", Status: "ok", Detail: detail,
 		})
 	}
 
@@ -712,10 +737,25 @@ func (s *Supervisor) Doctor(ctx context.Context) control.DoctorReport {
 	}
 
 	pfStatus := "inactive"
+	pfCheckStatus := "ok"
+	pfHint := ""
 	if s.deps.PF.Active() {
-		pfStatus = fmt.Sprintf("active (anchor %s)", s.cfg.PFAnchor)
+		if liveRules, err := s.deps.PF.InspectRules(ctx); err == nil && liveRules != "" {
+			pfStatus = fmt.Sprintf("active (%s: %s)", s.cfg.PFAnchor, liveRules)
+		} else if err == nil {
+			pfStatus = fmt.Sprintf("active (%s) — no filter/scrub rules visible", s.cfg.PFAnchor)
+			pfCheckStatus = "warn"
+			pfHint = "Toggle sharing off and back on to reload the pf TTL=64 scrub rule."
+		} else {
+			pfStatus = fmt.Sprintf("active (anchor %s)", s.cfg.PFAnchor)
+		}
 	}
-	checks = append(checks, control.DoctorCheck{Name: "macOS pf NAT/TTL Anchor", Status: "ok", Detail: pfStatus})
+	checks = append(checks, control.DoctorCheck{
+		Name:   "macOS pf NAT/TTL Anchor",
+		Status: pfCheckStatus,
+		Detail: pfStatus,
+		Hint:   pfHint,
+	})
 
 	return control.DoctorReport{CheckedAt: time.Now(), Checks: checks}
 }

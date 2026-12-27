@@ -20,19 +20,17 @@ APP_DIR="${ROOT_DIR}/dist/SkyBridge.app"
 PREBUILT_DIR="${ROOT_DIR}/dist/darwin-${GOARCH}"
 PREBUILT_TAR="${ROOT_DIR}/prebuilt/skybridge-darwin-${GOARCH}.tar.gz"
 
-if [[ ! -x "${PREBUILT_DIR}/skybridged" || ! -x "${PREBUILT_DIR}/skybridge" ]]; then
+if command -v go >/dev/null 2>&1; then
+  echo "Building Go binaries locally for darwin/${GOARCH}..."
+  (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
+elif [[ -f "${PREBUILT_TAR}" && ( ! -x "${PREBUILT_DIR}/skybridged" || ! -x "${PREBUILT_DIR}/skybridge" || "${PREBUILT_TAR}" -nt "${PREBUILT_DIR}/skybridged" || "${PREBUILT_TAR}" -nt "${PREBUILT_DIR}/skybridge" ) ]]; then
   mkdir -p "${PREBUILT_DIR}"
-  if [[ -f "${PREBUILT_TAR}" ]]; then
-    echo "Unpacking prebuilt macOS (${GOARCH}) binaries from ${PREBUILT_TAR}..."
-    tar -xzf "${PREBUILT_TAR}" -C "${PREBUILT_DIR}"
-    chmod +x "${PREBUILT_DIR}/skybridge" "${PREBUILT_DIR}/skybridged"
-  elif command -v go >/dev/null 2>&1; then
-    echo "Building Go binaries locally for darwin/${GOARCH}..."
-    (cd "${ROOT_DIR}" && make "build-darwin-${GOARCH}")
-  else
-    echo "error: prebuilt binaries not found at ${PREBUILT_TAR} and Go is not installed."
-    exit 1
-  fi
+  echo "Unpacking prebuilt macOS (${GOARCH}) binaries from ${PREBUILT_TAR}..."
+  tar -xzf "${PREBUILT_TAR}" -C "${PREBUILT_DIR}"
+  chmod +x "${PREBUILT_DIR}/skybridge" "${PREBUILT_DIR}/skybridged"
+elif [[ ! -x "${PREBUILT_DIR}/skybridged" || ! -x "${PREBUILT_DIR}/skybridge" ]]; then
+  echo "error: prebuilt binaries not found at ${PREBUILT_TAR} and Go is not installed."
+  exit 1
 fi
 
 if ! command -v swift >/dev/null 2>&1; then

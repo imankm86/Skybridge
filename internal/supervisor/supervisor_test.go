@@ -103,6 +103,14 @@ func (f *fakePF) Active() bool {
 	defer f.mu.Unlock()
 	return f.active
 }
+func (f *fakePF) InspectRules(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.active {
+		return "", nil
+	}
+	return "scrub out on en0 all min-ttl 64 fragment reassemble", nil
+}
 
 type fakeDNS struct{}
 
@@ -201,5 +209,42 @@ func TestSupervisorNativeTetheratorFlow(t *testing.T) {
 	}
 	if fu.disables != 1 || fp.Active() {
 		t.Fatalf("expected DisableTether and pf teardown, disables=%d pfActive=%v", fu.disables, fp.Active())
+	}
+}
+
+func TestSupervisorMultiDeviceNativeTetherator(t *testing.T) {
+	cfg := config.Default()
+	fu := &fakeUSB{status: usb.DeviceStatus{
+		USBConnected:       true,
+		DeviceCount:        2,
+		Devices:            []string{"iPhone", "iPhone"},
+		NeedsCDCActivation: true,
+	}}
+	fn := &fakeNet{
+		upstream: netif.UpstreamState{Interface: "en0", IPv4: "192.168.8.166", Gateway: "192.168.8.1"},
+		online:   true,
+	}
+	fp := &fakePF{}
+
+	sup := New(cfg, Deps{USB: fu, Net: fn, PF: fp, DNSResolver: fakeDNS{}, DisablePorts: true})
+	ctx := context.Background()
+
+	if err := sup.StartSharing(ctx); err != nil {
+		t.Fatalf("StartSharing: %v", err)
+	}
+	st := sup.Status()
+	if st.State != "active" || st.USB.DeviceCount != 2 || fu.enables != 1 || !fp.lastSpec.TetheredScrubOnly {
+		t.Fatalf("expected active multi-device tetherator, got st=%+v enables=%d spec=%+v", st, fu.enables, fp.lastSpec)
+	}
+
+	// Plugging in a 3rd device while active keeps the session up without re-enabling or tearing down.
+	fu.mu.Lock()
+	fu.status.DeviceCount = 3
+	fu.status.Devices = []string{"iPhone 1", "iPhone 2", "iPad"}
+	fu.status.InterfaceName = "bridge100"
+	fu.mu.Unlock()
+	sup.Reconcile(ctx)
+	if st := sup.Status(); st.State != "active" || st.USB.DeviceCount != 3 || fu.enables != 1 || fu.disables != 0 {
+		t.Fatalf("expected seamless 3-device expansion, got st=%+v enables=%d disables=%d", st, fu.enables, fu.disables)
 	}
 }

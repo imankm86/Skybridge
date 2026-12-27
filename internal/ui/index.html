@@ -361,6 +361,9 @@ function render(st) {
 
   // USB Connectivity Card
   const usb = st.usb || {};
+  const devCount = usb.device_count || (usb.usb_connected ? 1 : 0);
+  const devNoun = devCount > 1 ? `${devCount} Devices` : 'iPhone';
+  const devNames = (usb.devices && usb.devices.length) ? usb.devices.join(', ') : '';
   if (usb.hotspot_conflict) {
     $('usbDot').className = 'dot fail';
     $('usbTitle').textContent = 'Personal Hotspot Conflict';
@@ -368,15 +371,17 @@ function render(st) {
   } else if (usb.usb_connected) {
     $('usbDot').className = 'dot ok';
     $('usbTitle').textContent = st.state === 'active'
-      ? 'iPhone Tethered (USB)'
-      : (usb.interface_name ? `iPhone Connected (${usb.interface_name})` : 'iPhone Connected (USB)');
+      ? `${devNoun} Tethered (USB)`
+      : (devCount > 1 ? `${devCount} Devices Connected (USB)` : (usb.interface_name ? `iPhone Connected (${usb.interface_name})` : 'iPhone Connected (USB)'));
     $('usbDetail').textContent = st.lease
       ? `IP ${st.lease.ip} · ${st.lease.hostname || usb.hardware_port || 'USB Ethernet'}`
-      : (st.state === 'active' ? 'Internet shared over USB (Airplane Mode works)' : 'Cable ready — flip Share Flight Wi-Fi ON');
+      : (st.state === 'active'
+        ? (devNames ? `${devNames} · Airplane Mode works` : 'Internet shared over USB (Airplane Mode works)')
+        : (devCount > 1 ? `${devCount} cables ready — flip Share Flight Wi-Fi ON` : 'Cable ready — flip Share Flight Wi-Fi ON'));
   } else {
     $('usbDot').className = 'dot';
     $('usbTitle').textContent = 'No iPhone Detected';
-    $('usbDetail').textContent = 'Connect iPhone with a data-capable USB cable';
+    $('usbDetail').textContent = 'Connect 1 or more iPhones with data USB cables';
   }
 
   // Upstream Wi-Fi Card

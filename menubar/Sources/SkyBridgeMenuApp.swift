@@ -25,11 +25,20 @@ struct StatusResponse: Decodable {
 
     struct USBInfo: Decodable {
         let usb_connected: Bool
+        let device_count: Int?
+        let devices: [String]?
         let interface_name: String?
         let hardware_port: String?
         let existing_ipv4: String?
         let hotspot_conflict: Bool
         let needs_cdc_activation: Bool
+        let tether: TetherInfo?
+    }
+
+    struct TetherInfo: Decodable {
+        let active: Bool
+        let primary_interface: String?
+        let devices: [String]?
     }
 
     struct UpstreamInfo: Decodable {
@@ -62,6 +71,7 @@ struct DoctorResponse: Decodable {
 
 struct LocalUSBProbe {
     var connected: Bool = false
+    var deviceCount: Int = 0
     var interfaceName: String = ""
     var hotspotConflict: Bool = false
     var needsCDCActivation: Bool = false
@@ -257,6 +267,7 @@ final class BridgeStore: ObservableObject {
 
     nonisolated private static func probeUSBDirectly() -> LocalUSBProbe {
         var probe = LocalUSBProbe()
+        var hwCount = 0
         let (_, hwData) = exec("/usr/sbin/networksetup", ["-listallhardwareports"])
         let hwText = String(data: hwData, encoding: .utf8) ?? ""
         for block in hwText.components(separatedBy: "\n\n") {
@@ -266,28 +277,44 @@ final class BridgeStore: ObservableObject {
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
                     if trimmed.hasPrefix("Device:") {
                         let dev = trimmed.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
-                        probe.connected = true
-                        probe.interfaceName = dev
+                        hwCount += 1
+                        if probe.interfaceName.isEmpty {
+                            probe.interfaceName = dev
+                        }
                         let (_, ipData) = exec("/usr/sbin/ipconfig", ["getifaddr", dev])
                         let ip = String(data: ipData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         if ip.hasPrefix("172.20.10.") {
+                            probe.connected = true
                             probe.hotspotConflict = true
+                            probe.interfaceName = dev
                             probe.summary = "Personal Hotspot is ON (\(ip)) — turn it OFF on iPhone"
-                        } else {
-                            probe.summary = "iPhone USB ready on \(dev)"
                         }
-                        return probe
                     }
                 }
             }
         }
 
         let (_, usbData) = exec("/usr/sbin/ioreg", ["-p", "IOUSB", "-w0"])
-        let usbText = (String(data: usbData, encoding: .utf8) ?? "").lowercased()
-        if usbText.contains("iphone") || usbText.contains("ipad") {
+        let usbText = String(data: usbData, encoding: .utf8) ?? ""
+        var usbCount = 0
+        for line in usbText.components(separatedBy: "\n") {
+            let lower = line.lowercased()
+            if lower.contains("+-o iphone@") || lower.contains("+-o ipad@") {
+                usbCount += 1
+            }
+        }
+
+        let total = max(hwCount, usbCount)
+        probe.deviceCount = total
+        if probe.hotspotConflict {
+            return probe
+        }
+        if total > 0 {
             probe.connected = true
             probe.needsCDCActivation = true
-            probe.summary = "iPhone detected on USB (unlock & tap Trust)"
+            probe.summary = total > 1
+                ? "\(total) iOS devices detected on USB"
+                : "iPhone detected on USB (unlock & tap Trust)"
         } else {
             probe.summary = "No iPhone detected — plug in with a data cable"
         }
@@ -549,12 +576,24 @@ struct PopoverContentView: View {
         return .gray
     }
 
+    private var connectedDeviceCount: Int {
+        if let st = store.status {
+            if let c = st.usb.device_count, c > 0 { return c }
+            return st.usb.usb_connected ? 1 : 0
+        }
+        return store.localUSB.deviceCount
+    }
+
     private var usbTitle: String {
+        let count = connectedDeviceCount
         if let st = store.status {
             if st.usb.hotspot_conflict { return "Personal Hotspot Conflict" }
             if st.usb.usb_connected {
                 if st.state == "active" {
-                    return "iPhone Tethered (USB)"
+                    return count > 1 ? "\(count) Devices Tethered (USB)" : "iPhone Tethered (USB)"
+                }
+                if count > 1 {
+                    return "\(count) Devices Connected (USB)"
                 }
                 if let dev = st.usb.interface_name, !dev.isEmpty {
                     return "iPhone Connected (\(dev))"
@@ -564,11 +603,14 @@ struct PopoverContentView: View {
             return "No iPhone Detected"
         }
         if store.localUSB.hotspotConflict { return "Personal Hotspot Conflict" }
-        if store.localUSB.connected { return "iPhone Connected (USB)" }
+        if store.localUSB.connected {
+            return count > 1 ? "\(count) Devices Connected (USB)" : "iPhone Connected (USB)"
+        }
         return "No iPhone Detected"
     }
 
     private var usbDetail: String {
+        let count = connectedDeviceCount
         if let st = store.status {
             if st.usb.hotspot_conflict {
                 return "Turn OFF Personal Hotspot on iPhone"
@@ -577,12 +619,18 @@ struct PopoverContentView: View {
                 return "IP \(lease.ip) · \(lease.hostname ?? "iPhone Ethernet")"
             }
             if st.usb.usb_connected {
+                let names = (st.usb.devices ?? []).filter { !$0.isEmpty }
                 if st.state == "active" {
+                    if !names.isEmpty && count > 1 {
+                        return "\(names.joined(separator: ", ")) · Airplane Mode works"
+                    }
                     return "Internet shared over USB (Airplane Mode works)"
                 }
-                return "Cable ready — flip Share Flight Wi-Fi ON"
+                return count > 1
+                    ? "\(count) cables ready — flip Share Flight Wi-Fi ON"
+                    : "Cable ready — flip Share Flight Wi-Fi ON"
             }
-            return "Plug in with a data-capable USB cable"
+            return "Plug in 1 or more iPhones with data USB cables"
         }
         return store.localUSB.summary
     }
@@ -647,9 +695,10 @@ struct PopoverContentView: View {
     }
 
     private func trafficStrip(_ st: StatusResponse) -> some View {
-        HStack {
+        let target = connectedDeviceCount > 1 ? "iPhones" : "iPhone"
+        return HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("↓ To iPhone")
+                Text("↓ To \(target)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
                 Text("\(formatBytes(st.session_bytes_out)) (\(formatBytes(UInt64(max(0, st.rate_out_bps))))/s)")
@@ -657,7 +706,7 @@ struct PopoverContentView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
-                Text("↑ From iPhone")
+                Text("↑ From \(target)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
                 Text("\(formatBytes(st.session_bytes_in)) (\(formatBytes(UInt64(max(0, st.rate_in_bps))))/s)")

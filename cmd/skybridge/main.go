@@ -180,10 +180,17 @@ func renderStatus(st control.StatusSnapshot, asJSON bool) {
 
 	usbDesc := "not connected"
 	if st.USB.USBConnected {
+		countPrefix := ""
+		if st.USB.DeviceCount > 1 {
+			countPrefix = fmt.Sprintf("%d devices — ", st.USB.DeviceCount)
+		}
 		if st.USB.InterfaceName != "" {
-			usbDesc = fmt.Sprintf("%s (%s)", st.USB.InterfaceName, st.USB.HardwarePort)
+			usbDesc = fmt.Sprintf("%s%s (%s)", countPrefix, st.USB.InterfaceName, st.USB.HardwarePort)
 		} else if st.USB.NeedsCDCActivation {
-			usbDesc = "detected on USB (activating CDC-NCM...)"
+			usbDesc = fmt.Sprintf("%sdetected on USB (ready for macOS Tetherator)", countPrefix)
+		}
+		if len(st.USB.Devices) > 0 {
+			usbDesc += fmt.Sprintf(" [%s]", strings.Join(st.USB.Devices, ", "))
 		}
 		if st.USB.HotspotConflict {
 			usbDesc += " [CONFLICT: Personal Hotspot ON]"
@@ -193,8 +200,14 @@ func renderStatus(st control.StatusSnapshot, asJSON bool) {
 
 	if st.Lease != nil {
 		fmt.Printf("iPhone Lease    : %s (MAC %s, host %q)\n", st.Lease.IP, st.Lease.MAC, st.Lease.Hostname)
-	} else {
-		fmt.Printf("iPhone Lease    : waiting for DHCP request (%s -> %s)\n", st.HostIP, st.ClientIP)
+	} else if st.USB.Tether.Active {
+		devices := "awaiting device attachment"
+		if len(st.USB.Tether.Devices) > 0 {
+			devices = strings.Join(st.USB.Tether.Devices, ", ")
+		}
+		fmt.Printf("USB Tetherator  : ACTIVE (macOS native, primary=%s, devices: %s)\n", st.USB.Tether.PrimaryInterface, devices)
+	} else if st.Enabled {
+		fmt.Printf("iPhone Lease    : waiting for USB tethering / DHCP (%s -> %s)\n", st.HostIP, st.ClientIP)
 	}
 
 	upDesc := "none"
