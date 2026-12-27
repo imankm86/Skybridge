@@ -110,6 +110,8 @@ echo "Built ${APP_DIR}"
 
 if [[ "${1:-}" == "--install" ]]; then
   echo "Installing to /Applications/SkyBridge.app..."
+  pkill -x SkyBridge 2>/dev/null || true
+  sleep 0.3
   rm -rf /Applications/SkyBridge.app
   cp -R "${APP_DIR}" /Applications/SkyBridge.app
   open /Applications/SkyBridge.app

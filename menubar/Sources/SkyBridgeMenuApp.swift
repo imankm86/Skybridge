@@ -82,6 +82,7 @@ final class BridgeStore: ObservableObject {
     @Published var copiedProxy: Bool = false
 
     private var timer: Timer?
+    private var isPolling: Bool = false
 
     init() {
         refresh()
@@ -110,7 +111,9 @@ final class BridgeStore: ObservableObject {
     }
 
     func refresh() {
-        runCLI(["-json", "status"])
+        guard !isPolling && !isCheckingUSB else { return }
+        isPolling = true
+        runCLI(["-json", "status"], isBackgroundPoll: true)
     }
 
     func setSharing(_ on: Bool) {
@@ -207,9 +210,14 @@ final class BridgeStore: ObservableObject {
         }
     }
 
-    private func runCLI(_ args: [String]) {
+    private func runCLI(_ args: [String], isBackgroundPoll: Bool = false) {
         Task.detached { [weak self] in
             guard let self else { return }
+            defer {
+                if isBackgroundPoll {
+                    Task { @MainActor in self.isPolling = false }
+                }
+            }
             if let cli = await self.resolveCLIPath() {
                 let (code, data) = Self.exec(cli, args)
                 if code == 0, let decoded = try? JSONDecoder().decode(StatusResponse.self, from: data) {
@@ -232,13 +240,16 @@ final class BridgeStore: ObservableObject {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: launchPath)
         proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
         do {
             try proc.run()
+            // Drain the pipe BEFORE waitUntilExit() so large outputs never deadlock the 64KB pipe buffer.
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
-            return (proc.terminationStatus, pipe.fileHandleForReading.readDataToEndOfFile())
+            return (proc.terminationStatus, data)
         } catch {
             return (1, Data())
         }
@@ -271,9 +282,9 @@ final class BridgeStore: ObservableObject {
             }
         }
 
-        let (_, usbData) = exec("/usr/sbin/ioreg", ["-p", "IOUSB", "-w0", "-l"])
+        let (_, usbData) = exec("/usr/sbin/ioreg", ["-p", "IOUSB", "-w0"])
         let usbText = (String(data: usbData, encoding: .utf8) ?? "").lowercased()
-        if usbText.contains("\"iphone\"") || usbText.contains("\"ipad\"") {
+        if usbText.contains("iphone") || usbText.contains("ipad") {
             probe.connected = true
             probe.needsCDCActivation = true
             probe.summary = "iPhone detected on USB (unlock & tap Trust)"
