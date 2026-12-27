@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -107,6 +108,32 @@ func main() {
 		must(err)
 		renderStatus(st, *jsonOut)
 
+	case "direction", "dir":
+		if len(args) < 2 {
+			fatalf("usage: skybridge direction <mac-to-phone|phone-to-mac> [iphone-port]")
+		}
+		raw := strings.ReplaceAll(strings.ToLower(args[1]), "-", "_")
+		var d config.Direction
+		switch raw {
+		case "mac_to_phone", "mac", "send":
+			d = config.DirectionMacToPhone
+		case "phone_to_mac", "phone", "receive", "reverse":
+			d = config.DirectionPhoneToMac
+		default:
+			fatalf("invalid direction %q (choose: mac-to-phone, phone-to-mac)", args[1])
+		}
+		port := 0
+		if len(args) >= 3 {
+			p, err := strconv.Atoi(args[2])
+			if err != nil || p <= 0 || p > 65535 {
+				fatalf("invalid iPhone proxy port %q", args[2])
+			}
+			port = p
+		}
+		st, err := client.SetDirection(ctx, d, port)
+		must(err)
+		renderStatus(st, *jsonOut)
+
 	case "auto":
 		if len(args) < 2 {
 			fatalf("usage: skybridge auto <on|off>")
@@ -175,8 +202,18 @@ func renderStatus(st control.StatusSnapshot, asJSON bool) {
 
 	fmt.Printf("SkyBridge Status: %s\n", strings.ToUpper(st.State))
 	fmt.Println("------------------------------------------------------------")
+	dirLabel := "MacBook -> iPhone (share Mac Wi-Fi)"
+	if st.Direction == config.DirectionPhoneToMac {
+		dirLabel = fmt.Sprintf("iPhone -> MacBook (receive iPhone Wi-Fi via USB port %d)", st.PhoneProxyPort)
+	}
+	fmt.Printf("Direction       : %s\n", dirLabel)
 	fmt.Printf("Sharing Enabled : %v (auto-start on plug-in: %v)\n", st.Enabled, st.AutoStart)
-	fmt.Printf("Traffic Mode    : %s (pf anchor active: %v)\n", st.Mode, st.PFActive)
+	if st.Direction == config.DirectionPhoneToMac {
+		fmt.Printf("USB Relay Proxy : %s (iPhone port %d reachable: %v, macOS System Proxy: %v)\n",
+			st.LocalRelayAddr, st.PhoneProxyPort, st.PhoneProxyReachable, st.SysProxyActive)
+	} else {
+		fmt.Printf("Traffic Mode    : %s (pf anchor active: %v)\n", st.Mode, st.PFActive)
+	}
 
 	usbDesc := "not connected"
 	if st.USB.USBConnected {
@@ -284,6 +321,8 @@ Commands:
   stop                 Disable sharing and cleanly flush pf rules
   toggle               Toggle sharing ON/OFF
   mode <nat|proxy|both> Switch routing mode (nat = full L3 + TTL=64, proxy = HTTP/SOCKS5)
+  direction <mac-to-phone|phone-to-mac> [port]
+                       Switch sharing direction (default mac-to-phone; phone-to-mac tunnels to iPhone proxy port)
   auto <on|off>        Auto-start sharing whenever your iPhone is plugged in
   doctor               Run live diagnostics (USB, Hotspot conflict, captive portal, DNS)
   logs                 Print recent skybridged daemon log lines

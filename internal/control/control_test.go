@@ -30,6 +30,13 @@ func (h *stubHandler) SetMode(_ context.Context, m config.Mode) error {
 	h.st.Mode = m
 	return nil
 }
+func (h *stubHandler) SetDirection(_ context.Context, d config.Direction, port int) error {
+	h.st.Direction = d
+	if port > 0 {
+		h.st.PhoneProxyPort = port
+	}
+	return nil
+}
 func (h *stubHandler) SetAutoStart(v bool) { h.st.AutoStart = v }
 func (h *stubHandler) CheckUSB(context.Context) (StatusSnapshot, error) {
 	h.st.USB.USBConnected = true
@@ -75,6 +82,11 @@ func TestControlServerClientRoundTrip(t *testing.T) {
 	st, err = cli.SetMode(ctx, config.ModeBoth)
 	if err != nil || st.Mode != config.ModeBoth {
 		t.Fatalf("SetMode failed: st=%+v err=%v", st, err)
+	}
+
+	st, err = cli.SetDirection(ctx, config.DirectionPhoneToMac, 8888)
+	if err != nil || st.Direction != config.DirectionPhoneToMac || st.PhoneProxyPort != 8888 {
+		t.Fatalf("SetDirection failed: st=%+v err=%v", st, err)
 	}
 
 	st, err = cli.SetAutoStart(ctx, true)

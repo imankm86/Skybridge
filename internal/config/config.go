@@ -6,6 +6,21 @@ import (
 	"time"
 )
 
+// Direction controls which device provides internet over the USB cable.
+type Direction string
+
+const (
+	// DirectionMacToPhone shares MacBook Wi-Fi -> iPhone(s) over USB (default, zero iOS apps).
+	DirectionMacToPhone Direction = "mac_to_phone"
+	// DirectionPhoneToMac shares iPhone Wi-Fi -> MacBook over USB via /var/run/usbmuxd + iOS relay app.
+	DirectionPhoneToMac Direction = "phone_to_mac"
+)
+
+// Valid returns true if d is a supported sharing direction.
+func (d Direction) Valid() bool {
+	return d == DirectionMacToPhone || d == DirectionPhoneToMac
+}
+
 // Mode controls how iPhone traffic is routed through the MacBook.
 type Mode string
 
@@ -35,6 +50,9 @@ type Config struct {
 	WPADListenPort    int
 	PFAnchor          string
 	MinTTL            int
+	Direction         Direction
+	PhoneProxyPort    int
+	LocalRelayPort    int
 	Mode              Mode
 	AutoStart         bool
 	SocketPath        string
@@ -58,6 +76,9 @@ func Default() Config {
 		WPADListenPort:  8080,
 		PFAnchor:        "com.apple/skybridge",
 		MinTTL:          65, // Incremented on USB ingress so packets exit en0 with TTL=64
+		Direction:       DirectionMacToPhone,
+		PhoneProxyPort:  8888,
+		LocalRelayPort:  10888,
 		Mode:            ModeNAT,
 		AutoStart:       false, // Safe default: opt-in toggle so home charging doesn't trigger sharing
 		SocketPath:      "/var/run/skybridge.sock",
@@ -69,6 +90,9 @@ func Default() Config {
 
 // Validate checks that configuration values are coherent and safe.
 func (c Config) Validate() error {
+	if c.Direction != "" && !c.Direction.Valid() {
+		return fmt.Errorf("invalid direction %q (expected mac_to_phone or phone_to_mac)", c.Direction)
+	}
 	if !c.Mode.Valid() {
 		return fmt.Errorf("invalid mode %q (expected nat, proxy, or both)", c.Mode)
 	}

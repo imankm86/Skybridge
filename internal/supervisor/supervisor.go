@@ -14,7 +14,9 @@ import (
 	"skybridge/internal/netif"
 	"skybridge/internal/pf"
 	"skybridge/internal/proxy"
+	"skybridge/internal/sysproxy"
 	"skybridge/internal/usb"
+	"skybridge/internal/usbmux"
 )
 
 // USBDetector abstracts internal/usb.Detector for testing.
@@ -22,6 +24,19 @@ type USBDetector interface {
 	Detect(ctx context.Context) (usb.DeviceStatus, error)
 	EnableTether(ctx context.Context) error
 	DisableTether(ctx context.Context) error
+}
+
+// USBMuxClient abstracts internal/usbmux.Client for testing.
+type USBMuxClient interface {
+	ListUSBDevices(ctx context.Context) ([]usbmux.Device, error)
+	ProbePort(ctx context.Context, phonePort uint16) (usbmux.Device, error)
+}
+
+// SysProxyManager abstracts internal/sysproxy.Manager for testing.
+type SysProxyManager interface {
+	Apply(ctx context.Context, host string, port int) error
+	Restore(ctx context.Context) error
+	Active() bool
 }
 
 // NetManager abstracts internal/netif.Manager for testing.
@@ -50,6 +65,8 @@ type ServiceRunner interface {
 // Deps allows injecting real or fake platform dependencies.
 type Deps struct {
 	USB          USBDetector
+	USBMux       USBMuxClient
+	SysProxy     SysProxyManager
 	Net          NetManager
 	PF           PFManager
 	DNSResolver  dns.UpstreamResolver
@@ -61,20 +78,24 @@ type Supervisor struct {
 	cfg  config.Config
 	deps Deps
 
-	mu                 sync.RWMutex
-	state              string
-	enabled            bool
-	autoStart          bool
-	mode               config.Mode
-	usbStatus          usb.DeviceStatus
-	upstream           netif.UpstreamState
-	activeUSB          string
-	activeUpstream     string
-	nativeTetherActive bool
-	lastError          string
-	startedAt          *time.Time
-	lastPollWall       time.Time
-	lastHealthCheck    time.Time
+	mu                  sync.RWMutex
+	state               string
+	enabled             bool
+	autoStart           bool
+	direction           config.Direction
+	phoneProxyPort      int
+	phoneProxyReachable bool
+	mode                config.Mode
+	usbStatus           usb.DeviceStatus
+	upstream            netif.UpstreamState
+	activeUSB           string
+	activeUpstream      string
+	nativeTetherActive  bool
+	phoneRelayActive    bool
+	lastError           string
+	startedAt           *time.Time
+	lastPollWall        time.Time
+	lastHealthCheck     time.Time
 
 	baseCounters    netif.Counters
 	prevCounters    netif.Counters
@@ -89,6 +110,7 @@ type Supervisor struct {
 	dhcpSrv       *dhcp.Server
 	dnsSrv        *dns.Forwarder
 	proxySrv      *proxy.Server
+	usbRelay      *usbmux.Relay
 
 	logMu sync.Mutex
 	logs  []string
@@ -99,6 +121,12 @@ func New(cfg config.Config, deps Deps) *Supervisor {
 	if deps.USB == nil {
 		deps.USB = usb.NewDetector(cfg.USBInterface)
 	}
+	if deps.USBMux == nil {
+		deps.USBMux = usbmux.NewClient(usbmux.DefaultSocketPath)
+	}
+	if deps.SysProxy == nil {
+		deps.SysProxy = sysproxy.NewManager()
+	}
 	if deps.Net == nil {
 		deps.Net = netif.NewManager()
 	}
@@ -108,14 +136,27 @@ func New(cfg config.Config, deps Deps) *Supervisor {
 	if deps.DNSResolver == nil {
 		deps.DNSResolver = dns.ScutilResolver{ExcludeIP: cfg.HostIP.String()}
 	}
+	dir := cfg.Direction
+	if !dir.Valid() {
+		dir = config.DirectionMacToPhone
+	}
+	phonePort := cfg.PhoneProxyPort
+	if phonePort <= 0 {
+		phonePort = 8888
+	}
+	if cfg.LocalRelayPort <= 0 {
+		cfg.LocalRelayPort = 10888
+	}
 
 	return &Supervisor{
-		cfg:       cfg,
-		deps:      deps,
-		state:     "idle",
-		autoStart: cfg.AutoStart,
-		mode:      cfg.Mode,
-		logs:      make([]string, 0, 200),
+		cfg:            cfg,
+		deps:           deps,
+		state:          "idle",
+		autoStart:      cfg.AutoStart,
+		direction:      dir,
+		phoneProxyPort: phonePort,
+		mode:           cfg.Mode,
+		logs:           make([]string, 0, 200),
 	}
 }
 
@@ -179,12 +220,43 @@ func (s *Supervisor) SetMode(ctx context.Context, mode config.Mode) error {
 	s.mu.Lock()
 	prev := s.mode
 	s.mode = mode
-	wasActive := s.state == "active"
+	wasActive := s.state == "active" && s.direction == config.DirectionMacToPhone
 	s.mu.Unlock()
 
 	s.logf("mode changed: %s -> %s", prev, mode)
 	if wasActive {
 		_ = s.teardownSession(ctx, "recovering")
+		s.Reconcile(ctx)
+	}
+	return nil
+}
+
+// SetDirection switches between mac_to_phone (Mac Wi-Fi -> iPhone) and phone_to_mac (iPhone Wi-Fi -> Mac over USB).
+func (s *Supervisor) SetDirection(ctx context.Context, dir config.Direction, phoneProxyPort int) error {
+	if !dir.Valid() {
+		return fmt.Errorf("invalid direction %q", dir)
+	}
+	if phoneProxyPort < 0 || phoneProxyPort > 65535 {
+		return fmt.Errorf("invalid phone proxy port %d", phoneProxyPort)
+	}
+
+	s.mu.Lock()
+	prevDir := s.direction
+	prevPort := s.phoneProxyPort
+	s.direction = dir
+	if phoneProxyPort > 0 {
+		s.phoneProxyPort = phoneProxyPort
+	}
+	s.lastError = ""
+	needRestart := s.state != "idle" && (prevDir != dir || (dir == config.DirectionPhoneToMac && prevPort != s.phoneProxyPort))
+	enabled := s.enabled
+	s.mu.Unlock()
+
+	s.logf("direction changed: %s -> %s (phone_port=%d)", prevDir, dir, s.phoneProxyPort)
+	if needRestart {
+		_ = s.teardownSession(ctx, "recovering")
+	}
+	if enabled || needRestart {
 		s.Reconcile(ctx)
 	}
 	return nil
@@ -247,6 +319,8 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 	s.usbStatus = usbSt
 	enabled := s.enabled
 	autoStart := s.autoStart
+	dir := s.direction
+	phonePort := s.phoneProxyPort
 	s.mu.Unlock()
 
 	if wasActive && usbSt.DeviceCount != prevDeviceCount && usbSt.DeviceCount > 0 {
@@ -260,9 +334,21 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 	// Determine whether sharing should be active right now.
 	shouldRun := enabled || (autoStart && usbSt.USBConnected)
 	if !shouldRun {
+		if dir == config.DirectionPhoneToMac && usbSt.USBConnected {
+			// Passive reachability probe when idle so the UI shows whether SkyBridge Relay is ready on iPhone.
+			_, probeErr := s.deps.USBMux.ProbePort(ctx, uint16(phonePort))
+			s.mu.Lock()
+			s.phoneProxyReachable = probeErr == nil
+			s.mu.Unlock()
+		}
 		if s.currentState() != "idle" {
 			_ = s.teardownSession(ctx, "idle")
 		}
+		return
+	}
+
+	if dir == config.DirectionPhoneToMac {
+		s.reconcilePhoneToMac(ctx, usbSt, phonePort, now)
 		return
 	}
 
@@ -355,6 +441,151 @@ func (s *Supervisor) Reconcile(ctx context.Context) {
 		s.logf("failed to start session: %v", startErr)
 		_ = s.teardownSession(ctx, "error")
 	}
+}
+
+func (s *Supervisor) reconcilePhoneToMac(ctx context.Context, usbSt usb.DeviceStatus, phonePort int, now time.Time) {
+	muxDevices, muxErr := s.deps.USBMux.ListUSBDevices(ctx)
+	hasUSB := len(muxDevices) > 0 || (muxErr != nil && usbSt.USBConnected)
+
+	if !hasUSB {
+		s.mu.Lock()
+		s.phoneProxyReachable = false
+		s.mu.Unlock()
+		if s.currentState() == "active" {
+			s.logf("iPhone unplugged; stopping USB relay and restoring macOS system proxy")
+			_ = s.teardownSession(ctx, "waiting_usb")
+		} else {
+			s.setState("waiting_usb")
+		}
+		return
+	}
+
+	s.mu.RLock()
+	relayActive := s.state == "active" && s.phoneRelayActive
+	relay := s.usbRelay
+	s.mu.RUnlock()
+
+	if relayActive {
+		if relay != nil {
+			s.updateRelayCounters(relay.Stats(), now)
+		}
+		return
+	}
+
+	// Probe the iPhone proxy port over /var/run/usbmuxd before applying macOS System Proxy.
+	dev, err := s.deps.USBMux.ProbePort(ctx, uint16(phonePort))
+	if err != nil {
+		s.mu.Lock()
+		s.phoneProxyReachable = false
+		s.lastError = fmt.Sprintf("Open SkyBridge Relay on your iPhone and tap Start (port %d)", phonePort)
+		s.state = "waiting_phone_proxy"
+		s.mu.Unlock()
+		return
+	}
+
+	if s.currentState() == "active" {
+		_ = s.teardownSession(ctx, "attaching")
+	}
+
+	if err := s.startPhoneToMacSession(ctx, usbSt, dev.DeviceID, phonePort); err != nil {
+		s.setError(err.Error())
+		s.logf("failed to start phone->mac session: %v", err)
+		_ = s.teardownSession(ctx, "error")
+	}
+}
+
+func (s *Supervisor) startPhoneToMacSession(ctx context.Context, usbSt usb.DeviceStatus, deviceID, phonePort int) error {
+	s.setState("attaching")
+
+	// Make sure macOS Tetherator (Mac -> iPhone) is off so it doesn't hijack the iPhone's route.
+	if usbSt.Tether.Active {
+		_ = s.deps.USB.DisableTether(ctx)
+	}
+
+	sessCtx, cancel := context.WithCancel(context.Background())
+	var relay *usbmux.Relay
+	listenAddr := fmt.Sprintf("127.0.0.1:%d", s.cfg.LocalRelayPort)
+
+	if !s.deps.DisablePorts {
+		var muxClient *usbmux.Client
+		if realCli, ok := s.deps.USBMux.(*usbmux.Client); ok {
+			muxClient = realCli
+		}
+		relay = usbmux.NewRelay(usbmux.RelayOptions{
+			ListenAddr: listenAddr,
+			DeviceID:   deviceID,
+			PhonePort:  uint16(phonePort),
+			Client:     muxClient,
+		})
+		go func() {
+			if err := relay.Start(sessCtx); err != nil {
+				s.logf("usbmux relay exited: %v", err)
+			}
+		}()
+	}
+
+	if err := s.deps.SysProxy.Apply(ctx, "127.0.0.1", s.cfg.LocalRelayPort); err != nil {
+		cancel()
+		if relay != nil {
+			relay.Stop()
+		}
+		return err
+	}
+
+	now := time.Now()
+	s.mu.Lock()
+	s.sessionCancel = cancel
+	s.usbRelay = relay
+	s.phoneRelayActive = true
+	s.phoneProxyReachable = true
+	s.nativeTetherActive = false
+	s.activeUSB = "usbmuxd"
+	s.activeUpstream = "iPhone Wi-Fi"
+	s.state = "active"
+	s.lastError = ""
+	s.startedAt = &now
+	s.hasBaseCounters = false
+	s.sessionBytesIn = 0
+	s.sessionBytesOut = 0
+	s.rateInBPS = 0
+	s.rateOutBPS = 0
+	s.mu.Unlock()
+
+	s.logf("session ACTIVE (iPhone -> Mac via usbmuxd): local=%s -> iPhone:%d (macOS System Proxy enabled)",
+		listenAddr, phonePort)
+	return nil
+}
+
+func (s *Supervisor) updateRelayCounters(st usbmux.Stats, now time.Time) {
+	// Map Download (iPhone -> Mac = BytesRX) to sessionBytesOut and Upload (Mac -> iPhone = BytesTX) to sessionBytesIn
+	// so UI down/up arrows stay consistent across both directions.
+	c := netif.Counters{BytesIn: st.BytesTX, BytesOut: st.BytesRX}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasBaseCounters {
+		s.baseCounters = c
+		s.prevCounters = c
+		s.prevCounterTime = now
+		s.hasBaseCounters = true
+		return
+	}
+	if c.BytesIn >= s.baseCounters.BytesIn {
+		s.sessionBytesIn = c.BytesIn - s.baseCounters.BytesIn
+	}
+	if c.BytesOut >= s.baseCounters.BytesOut {
+		s.sessionBytesOut = c.BytesOut - s.baseCounters.BytesOut
+	}
+	dt := now.Sub(s.prevCounterTime).Seconds()
+	if dt > 0 {
+		if c.BytesIn >= s.prevCounters.BytesIn {
+			s.rateInBPS = float64(c.BytesIn-s.prevCounters.BytesIn) / dt
+		}
+		if c.BytesOut >= s.prevCounters.BytesOut {
+			s.rateOutBPS = float64(c.BytesOut-s.prevCounters.BytesOut) / dt
+		}
+	}
+	s.prevCounters = c
+	s.prevCounterTime = now
 }
 
 func (s *Supervisor) startNativeTetherSession(ctx context.Context, usbIface, upstreamIface string) error {
@@ -535,11 +766,15 @@ func (s *Supervisor) teardownSession(ctx context.Context, nextState string) erro
 	dhcpSrv := s.dhcpSrv
 	dnsSrv := s.dnsSrv
 	proxySrv := s.proxySrv
+	usbRelay := s.usbRelay
 	s.dhcpSrv = nil
 	s.dnsSrv = nil
 	s.proxySrv = nil
+	s.usbRelay = nil
 	wasNativeTether := s.nativeTetherActive
+	wasPhoneRelay := s.phoneRelayActive
 	s.nativeTetherActive = false
+	s.phoneRelayActive = false
 	usbIf := s.activeUSB
 	s.activeUSB = ""
 	s.activeUpstream = ""
@@ -561,15 +796,24 @@ func (s *Supervisor) teardownSession(ctx context.Context, nextState string) erro
 	if proxySrv != nil {
 		proxySrv.Stop()
 	}
+	if usbRelay != nil {
+		usbRelay.Stop()
+	}
 
 	var pfErr error
 	if s.deps.PF.Active() {
 		pfErr = s.deps.PF.Teardown(ctx)
 	}
+	if wasPhoneRelay || s.deps.SysProxy.Active() {
+		s.logf("restoring macOS System Proxy settings")
+		if err := s.deps.SysProxy.Restore(ctx); err != nil && pfErr == nil {
+			pfErr = err
+		}
+	}
 	if wasNativeTether {
 		s.logf("disabling macOS native USB Tetherator")
 		_ = s.deps.USB.DisableTether(ctx)
-	} else if usbIf != "" {
+	} else if usbIf != "" && usbIf != "usbmuxd" {
 		_ = s.deps.Net.ClearUSBInterface(ctx, usbIf, s.cfg.HostIP)
 	}
 	return pfErr
@@ -619,21 +863,26 @@ func (s *Supervisor) Status() control.StatusSnapshot {
 	}
 
 	snap := control.StatusSnapshot{
-		State:           s.state,
-		Enabled:         s.enabled,
-		AutoStart:       s.autoStart,
-		Mode:            s.mode,
-		HostIP:          hostIP,
-		ClientIP:        s.cfg.ClientIP.String(),
-		USB:             s.usbStatus,
-		Upstream:        s.upstream,
-		PFActive:        s.deps.PF.Active(),
-		SessionBytesIn:  s.sessionBytesIn,
-		SessionBytesOut: s.sessionBytesOut,
-		RateInBPS:       s.rateInBPS,
-		RateOutBPS:      s.rateOutBPS,
-		LastError:       s.lastError,
-		UpdatedAt:       time.Now(),
+		State:               s.state,
+		Enabled:             s.enabled,
+		AutoStart:           s.autoStart,
+		Direction:           s.direction,
+		PhoneProxyPort:      s.phoneProxyPort,
+		LocalRelayAddr:      fmt.Sprintf("127.0.0.1:%d", s.cfg.LocalRelayPort),
+		PhoneProxyReachable: s.phoneProxyReachable,
+		SysProxyActive:      s.deps.SysProxy.Active(),
+		Mode:                s.mode,
+		HostIP:              hostIP,
+		ClientIP:            s.cfg.ClientIP.String(),
+		USB:                 s.usbStatus,
+		Upstream:            s.upstream,
+		PFActive:            s.deps.PF.Active(),
+		SessionBytesIn:      s.sessionBytesIn,
+		SessionBytesOut:     s.sessionBytesOut,
+		RateInBPS:           s.rateInBPS,
+		RateOutBPS:          s.rateOutBPS,
+		LastError:           s.lastError,
+		UpdatedAt:           time.Now(),
 	}
 	if s.startedAt != nil {
 		t := *s.startedAt
@@ -696,6 +945,48 @@ func (s *Supervisor) Doctor(ctx context.Context) control.DoctorReport {
 		checks = append(checks, control.DoctorCheck{
 			Name: "iPhone USB Link", Status: "ok", Detail: detail,
 		})
+	}
+
+	s.mu.RLock()
+	dir := s.direction
+	phonePort := s.phoneProxyPort
+	s.mu.RUnlock()
+
+	if dir == config.DirectionPhoneToMac {
+		if devs, err := s.deps.USBMux.ListUSBDevices(ctx); err != nil {
+			checks = append(checks, control.DoctorCheck{
+				Name: "Apple usbmuxd USB", Status: "fail", Detail: err.Error(),
+				Hint: "Verify your iPhone is plugged in via USB and trusted.",
+			})
+		} else if len(devs) == 0 {
+			checks = append(checks, control.DoctorCheck{
+				Name: "Apple usbmuxd USB", Status: "warn", Detail: "No USB iPhone visible to usbmuxd",
+				Hint: "Plug in your iPhone with a data cable and tap Trust This Computer.",
+			})
+		} else {
+			checks = append(checks, control.DoctorCheck{
+				Name: "Apple usbmuxd USB", Status: "ok", Detail: fmt.Sprintf("%d USB device(s) ready (serial %s)", len(devs), devs[0].SerialNumber),
+			})
+			if _, pErr := s.deps.USBMux.ProbePort(ctx, uint16(phonePort)); pErr != nil {
+				checks = append(checks, control.DoctorCheck{
+					Name: "iPhone Relay App", Status: "warn", Detail: fmt.Sprintf("Port %d not listening on iPhone", phonePort),
+					Hint: "Open SkyBridge Relay (or your iOS proxy app) on your iPhone and start it.",
+				})
+			} else {
+				checks = append(checks, control.DoctorCheck{
+					Name: "iPhone Relay App", Status: "ok", Detail: fmt.Sprintf("Listening on iPhone port %d over USB", phonePort),
+				})
+			}
+		}
+
+		sysState := "inactive"
+		if s.deps.SysProxy.Active() {
+			sysState = fmt.Sprintf("active (127.0.0.1:%d)", s.cfg.LocalRelayPort)
+		}
+		checks = append(checks, control.DoctorCheck{
+			Name: "macOS System Proxy", Status: "ok", Detail: sysState,
+		})
+		return control.DoctorReport{CheckedAt: time.Now(), Checks: checks}
 	}
 
 	upSt, err := s.deps.Net.DetectUpstream(ctx, s.cfg.UpstreamInterface, usbSt.InterfaceName)

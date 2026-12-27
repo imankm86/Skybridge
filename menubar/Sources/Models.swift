@@ -6,6 +6,11 @@ struct StatusResponse: Decodable {
     let state: String
     let enabled: Bool
     let auto_start: Bool
+    let direction: String?
+    let phone_proxy_port: Int?
+    let local_relay_addr: String?
+    let phone_proxy_reachable: Bool?
+    let sys_proxy_active: Bool?
     let mode: String
     let host_ip: String
     let client_ip: String

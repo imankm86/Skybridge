@@ -33,6 +33,13 @@ func (f *fakeDaemonClient) SetMode(_ context.Context, m config.Mode) (control.St
 	f.st.Mode = m
 	return f.st, nil
 }
+func (f *fakeDaemonClient) SetDirection(_ context.Context, d config.Direction, port int) (control.StatusSnapshot, error) {
+	f.st.Direction = d
+	if port > 0 {
+		f.st.PhoneProxyPort = port
+	}
+	return f.st, nil
+}
 func (f *fakeDaemonClient) SetAutoStart(_ context.Context, v bool) (control.StatusSnapshot, error) {
 	f.st.AutoStart = v
 	return f.st, nil

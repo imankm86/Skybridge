@@ -11,6 +11,7 @@ import (
 	"skybridge/internal/netif"
 	"skybridge/internal/pf"
 	"skybridge/internal/usb"
+	"skybridge/internal/usbmux"
 )
 
 type fakeUSB struct {
@@ -115,6 +116,56 @@ func (f *fakePF) InspectRules(context.Context) (string, error) {
 type fakeDNS struct{}
 
 func (fakeDNS) Upstreams(context.Context) ([]string, error) { return []string{"172.19.0.1:53"}, nil }
+
+type fakeUSBMux struct {
+	mu       sync.Mutex
+	devices  []usbmux.Device
+	probeErr error
+}
+
+func (f *fakeUSBMux) ListUSBDevices(context.Context) ([]usbmux.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]usbmux.Device(nil), f.devices...), nil
+}
+func (f *fakeUSBMux) ProbePort(context.Context, uint16) (usbmux.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.probeErr != nil {
+		return usbmux.Device{}, f.probeErr
+	}
+	if len(f.devices) == 0 {
+		return usbmux.Device{}, context.DeadlineExceeded
+	}
+	return f.devices[0], nil
+}
+
+type fakeSysProxy struct {
+	mu       sync.Mutex
+	active   bool
+	applies  int
+	restores int
+}
+
+func (f *fakeSysProxy) Apply(context.Context, string, int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.active = true
+	f.applies++
+	return nil
+}
+func (f *fakeSysProxy) Restore(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.active = false
+	f.restores++
+	return nil
+}
+func (f *fakeSysProxy) Active() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active
+}
 
 func TestSupervisorLifecycleAndRecovery(t *testing.T) {
 	cfg := config.Default()
@@ -246,5 +297,57 @@ func TestSupervisorMultiDeviceNativeTetherator(t *testing.T) {
 	sup.Reconcile(ctx)
 	if st := sup.Status(); st.State != "active" || st.USB.DeviceCount != 3 || fu.enables != 1 || fu.disables != 0 {
 		t.Fatalf("expected seamless 3-device expansion, got st=%+v enables=%d disables=%d", st, fu.enables, fu.disables)
+	}
+}
+
+func TestSupervisorPhoneToMacDirection(t *testing.T) {
+	cfg := config.Default()
+	fu := &fakeUSB{status: usb.DeviceStatus{USBConnected: true, DeviceCount: 1, Devices: []string{"iPhone"}}}
+	fm := &fakeUSBMux{
+		devices:  []usbmux.Device{{DeviceID: 4, SerialNumber: "IPHONE-TEST", ConnectionType: "USB"}},
+		probeErr: context.DeadlineExceeded,
+	}
+	fs := &fakeSysProxy{}
+	fn := &fakeNet{upstream: netif.UpstreamState{Interface: "en0"}}
+	fp := &fakePF{}
+
+	sup := New(cfg, Deps{
+		USB:          fu,
+		USBMux:       fm,
+		SysProxy:     fs,
+		Net:          fn,
+		PF:           fp,
+		DNSResolver:  fakeDNS{},
+		DisablePorts: true,
+	})
+	ctx := context.Background()
+
+	if err := sup.SetDirection(ctx, config.DirectionPhoneToMac, 8888); err != nil {
+		t.Fatalf("SetDirection: %v", err)
+	}
+	if err := sup.StartSharing(ctx); err != nil {
+		t.Fatalf("StartSharing: %v", err)
+	}
+
+	// While iOS relay app isn't listening yet, state should wait cleanly without touching macOS System Proxy.
+	if st := sup.Status(); st.State != "waiting_phone_proxy" || fs.Active() {
+		t.Fatalf("expected waiting_phone_proxy before iOS relay starts, got state=%s sysproxy=%v", st.State, fs.Active())
+	}
+
+	// User starts iOS relay app -> next reconcile brings session active and enables System Proxy.
+	fm.mu.Lock()
+	fm.probeErr = nil
+	fm.mu.Unlock()
+	sup.Reconcile(ctx)
+	if st := sup.Status(); st.State != "active" || !st.SysProxyActive || !st.PhoneProxyReachable || fs.applies != 1 {
+		t.Fatalf("expected active phone_to_mac session, got %+v applies=%d", st, fs.applies)
+	}
+
+	// Stopping sharing cleanly restores macOS System Proxy.
+	if err := sup.StopSharing(ctx); err != nil {
+		t.Fatalf("StopSharing: %v", err)
+	}
+	if fs.Active() || fs.restores != 1 {
+		t.Fatalf("expected sysproxy restored cleanly, active=%v restores=%d", fs.Active(), fs.restores)
 	}
 }

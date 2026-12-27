@@ -242,19 +242,26 @@ struct PopoverContentView: View {
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
         } else if let st = store.status, st.state == "active" {
+            let badge = store.isPhoneToMac
+                ? (store.isSysProxyActive ? "USB Proxy" : "Relay")
+                : (st.pf_active ? "TTL 64" : "Native")
             if let started = st.startedDate {
                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                     let dur = Formatters.elapsed(since: started, now: context.date)
-                    let shield = st.pf_active ? "TTL 64" : "Native"
-                    Text("Live \(dur) · \(shield)")
+                    Text("Live \(dur) · \(badge)")
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundColor(.secondary)
                 }
             } else {
-                Text("Sharing over USB · \(st.pf_active ? "TTL 64" : "Active")")
+                Text("Sharing over USB · \(badge)")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
+        } else if store.status?.state == "waiting_phone_proxy" {
+            Text("Open SkyBridge Relay on iPhone (:\(store.phoneProxyPort))")
+                .font(.system(size: 11))
+                .foregroundColor(.orange)
+                .lineLimit(2)
         } else if let err = store.status?.last_error, !err.isEmpty {
             Text(err)
                 .font(.system(size: 11))
@@ -264,6 +271,11 @@ struct PopoverContentView: View {
             Text("Waiting for iPhone USB cable…")
                 .font(.system(size: 11))
                 .foregroundColor(.orange)
+        } else if store.isPhoneToMac {
+            let ready = store.isPhoneProxyReachable ? "iPhone Relay ready" : "iPhone Wi-Fi → MacBook USB"
+            Text(ready)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
         } else {
             let count = store.connectedDeviceCount
             Text(count > 0 ? "Ready · \(count == 1 ? "1 device" : "\(count) devices") on USB" : "Flight Wi-Fi → iPhone USB")
@@ -279,7 +291,7 @@ struct PopoverContentView: View {
             switch st.state {
             case "active": return ("LIVE", .green)
             case "conflict", "error": return (st.state.uppercased(), .red)
-            case "waiting_usb", "activating_usb", "attaching", "recovering": return ("WAIT", .orange)
+            case "waiting_usb", "waiting_phone_proxy", "activating_usb", "attaching", "recovering": return ("WAIT", .orange)
             default: return ("OFF", .secondary)
             }
         }()
@@ -342,51 +354,161 @@ struct PopoverContentView: View {
                     .disabled(store.isCheckingUSB)
                 }
 
-                // 3-node visual bridge flow: Wi-Fi -> MacBook -> iPhone(s)
-                HStack(spacing: 0) {
-                    bridgeNode(
-                        icon: wifiPortal ? "wifi.exclamationmark" : "wifi",
-                        title: store.status?.upstream.interface.isEmpty == false ? (store.status?.upstream.interface ?? "Wi-Fi") : "Wi-Fi",
-                        subtitle: wifiPortal ? "Portal" : (wifiUp ? "Online" : "Offline"),
-                        active: wifiUp || wifiPortal,
-                        gradient: wifiPortal ? [.orange, .yellow] : [.blue, .cyan],
-                        badgeIcon: nil,
-                        badgeColor: .clear
-                    )
-                    .onTapGesture {
-                        if wifiPortal { store.openCaptivePortal() }
+                // Direction switcher pill: Mac -> iPhone | iPhone -> Mac
+                if !store.daemonOffline {
+                    HStack(spacing: 3) {
+                        directionChip(
+                            title: "Mac → iPhone",
+                            selected: !store.isPhoneToMac,
+                            action: { store.setDirection("mac-to-phone") }
+                        )
+                        directionChip(
+                            title: "iPhone → Mac",
+                            selected: store.isPhoneToMac,
+                            action: { store.setDirection("phone-to-mac") }
+                        )
                     }
-
-                    BridgeConnector(active: sharing && wifiUp, color: .blue)
-
-                    bridgeNode(
-                        icon: "laptopcomputer",
-                        title: "MacBook",
-                        subtitle: pfShield ? "TTL 64" : (sharing ? "Bridge" : "Host"),
-                        active: sharing,
-                        gradient: [.indigo, .blue],
-                        badgeIcon: pfShield ? "checkmark.shield.fill" : nil,
-                        badgeColor: .green
-                    )
-
-                    BridgeConnector(active: sharing && usbReady, color: .green)
-
-                    bridgeNode(
-                        icon: store.connectedDeviceCount > 1 ? "iphone.gen3" : "iphone",
-                        title: store.connectedDeviceCount > 1 ? "\(store.connectedDeviceCount) Devices" : "iPhone",
-                        subtitle: store.hasUSBConflict ? "Conflict" : (usbReady ? (sharing ? "Online" : "USB OK") : "Unplugged"),
-                        active: usbReady || store.hasUSBConflict,
-                        gradient: store.hasUSBConflict
-                            ? [.red, .orange]
-                            : (sharing ? [.green, Color(red: 0.12, green: 0.72, blue: 0.52)] : [.teal, .blue]),
-                        badgeIcon: store.connectedDeviceCount > 1 ? "\(min(store.connectedDeviceCount, 9)).circle.fill" : nil,
-                        badgeColor: .blue
-                    )
+                    .padding(2.5)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(Capsule())
                 }
-                .padding(.vertical, 2)
 
-                // Detail bar: captive portal / hotspot conflict / connected device chips
-                if wifiPortal {
+                // 3-node visual bridge flow (reverses cleanly for iPhone -> Mac)
+                if store.isPhoneToMac {
+                    HStack(spacing: 0) {
+                        bridgeNode(
+                            icon: "iphone",
+                            title: "iPhone",
+                            subtitle: store.isPhoneProxyReachable ? "Wi-Fi OK" : (store.hasUSBConnected ? "Open App" : "Unplugged"),
+                            active: store.hasUSBConnected,
+                            gradient: store.isPhoneProxyReachable ? [.green, .teal] : [.orange, .yellow],
+                            badgeIcon: store.isPhoneProxyReachable ? "wifi" : nil,
+                            badgeColor: .green
+                        )
+
+                        BridgeConnector(active: sharing && store.isPhoneProxyReachable, color: .green)
+
+                        bridgeNode(
+                            icon: "cable.connector",
+                            title: "USB Cable",
+                            subtitle: "Port \(store.phoneProxyPort)",
+                            active: sharing,
+                            gradient: [.indigo, .blue],
+                            badgeIcon: nil,
+                            badgeColor: .clear
+                        )
+
+                        BridgeConnector(active: sharing && store.isSysProxyActive, color: .blue)
+
+                        bridgeNode(
+                            icon: "laptopcomputer",
+                            title: "MacBook",
+                            subtitle: store.isSysProxyActive ? "Online" : "Ready",
+                            active: sharing && store.isSysProxyActive,
+                            gradient: [.blue, .cyan],
+                            badgeIcon: store.isSysProxyActive ? "checkmark.circle.fill" : nil,
+                            badgeColor: .green
+                        )
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    HStack(spacing: 0) {
+                        bridgeNode(
+                            icon: wifiPortal ? "wifi.exclamationmark" : "wifi",
+                            title: store.status?.upstream.interface.isEmpty == false ? (store.status?.upstream.interface ?? "Wi-Fi") : "Wi-Fi",
+                            subtitle: wifiPortal ? "Portal" : (wifiUp ? "Online" : "Offline"),
+                            active: wifiUp || wifiPortal,
+                            gradient: wifiPortal ? [.orange, .yellow] : [.blue, .cyan],
+                            badgeIcon: nil,
+                            badgeColor: .clear
+                        )
+                        .onTapGesture {
+                            if wifiPortal { store.openCaptivePortal() }
+                        }
+
+                        BridgeConnector(active: sharing && wifiUp, color: .blue)
+
+                        bridgeNode(
+                            icon: "laptopcomputer",
+                            title: "MacBook",
+                            subtitle: pfShield ? "TTL 64" : (sharing ? "Bridge" : "Host"),
+                            active: sharing,
+                            gradient: [.indigo, .blue],
+                            badgeIcon: pfShield ? "checkmark.shield.fill" : nil,
+                            badgeColor: .green
+                        )
+
+                        BridgeConnector(active: sharing && usbReady, color: .green)
+
+                        bridgeNode(
+                            icon: store.connectedDeviceCount > 1 ? "iphone.gen3" : "iphone",
+                            title: store.connectedDeviceCount > 1 ? "\(store.connectedDeviceCount) Devices" : "iPhone",
+                            subtitle: store.hasUSBConflict ? "Conflict" : (usbReady ? (sharing ? "Online" : "USB OK") : "Unplugged"),
+                            active: usbReady || store.hasUSBConflict,
+                            gradient: store.hasUSBConflict
+                                ? [.red, .orange]
+                                : (sharing ? [.green, Color(red: 0.12, green: 0.72, blue: 0.52)] : [.teal, .blue]),
+                            badgeIcon: store.connectedDeviceCount > 1 ? "\(min(store.connectedDeviceCount, 9)).circle.fill" : nil,
+                            badgeColor: .blue
+                        )
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                // Detail bar: phone->mac relay hint / captive portal / hotspot conflict / connected device chips
+                if store.isPhoneToMac {
+                    if store.status?.state == "waiting_phone_proxy" {
+                        HStack(spacing: 7) {
+                            Image(systemName: "iphone.radiowaves.left.and.right")
+                                .foregroundColor(.orange)
+                                .font(.system(size: 12))
+                            Text("Open SkyBridge Relay on your iPhone and tap Start (port \(store.phoneProxyPort)).")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.12))
+                        .cornerRadius(9)
+                    } else if store.hasUSBConnected {
+                        HStack(spacing: 6) {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(sharing ? Color.green : (store.isPhoneProxyReachable ? Color.teal : Color.orange))
+                                    .frame(width: 6, height: 6)
+                                Text(sharing ? "System Proxy Active" : (store.isPhoneProxyReachable ? "iPhone Relay Ready" : "USB Connected"))
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.06))
+                            .clipShape(Capsule())
+
+                            Spacer(minLength: 4)
+
+                            Button(store.copiedProxy ? "Copied" : store.localRelayAddr) {
+                                store.copyToClipboard("export ALL_PROXY=http://\(store.localRelayAddr)")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.04))
+                            .clipShape(Capsule())
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "cable.connector")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                            Text("Connect your iPhone with a USB cable and open SkyBridge Relay.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } else if wifiPortal {
                     HStack(spacing: 8) {
                         Image(systemName: "safari.fill")
                             .foregroundColor(.orange)
@@ -464,6 +586,19 @@ struct PopoverContentView: View {
         }
     }
 
+    private func directionChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                .foregroundColor(selected ? .primary : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .background(selected ? Color.primary.opacity(0.13) : Color.clear)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func bridgeNode(
         icon: String,
         title: String,
@@ -508,7 +643,7 @@ struct PopoverContentView: View {
         let autoOn = store.status?.auto_start ?? false
 
         return HStack(spacing: 10) {
-            // Left Tile: Routing Mode (tap to expand mode picker)
+            // Left Tile: Routing Mode (Mac -> iPhone) OR iPhone Port (iPhone -> Mac)
             Button(action: {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                     showModePicker.toggle()
@@ -517,17 +652,17 @@ struct PopoverContentView: View {
                 ControlCenterCard(tint: showModePicker ? .blue : nil, padding: 10) {
                     HStack(spacing: 9) {
                         CircleBadgeIcon(
-                            systemName: modeIcon(mode),
+                            systemName: store.isPhoneToMac ? "antenna.radiowaves.left.and.right" : modeIcon(mode),
                             active: true,
-                            activeGradient: mode == "proxy" ? [.purple, .indigo] : [.blue, .cyan],
+                            activeGradient: store.isPhoneToMac ? [.green, .teal] : (mode == "proxy" ? [.purple, .indigo] : [.blue, .cyan]),
                             size: 30,
                             iconSize: 13
                         )
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("Mode")
+                            Text(store.isPhoneToMac ? "Relay Port" : "Mode")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(.primary)
-                            Text(modeLabel(mode))
+                            Text(store.isPhoneToMac ? "iPhone :\(store.phoneProxyPort)" : modeLabel(mode))
                                 .font(.system(size: 10.5))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
@@ -571,36 +706,37 @@ struct PopoverContentView: View {
         }
     }
 
+    @ViewBuilder
     private var modeDrawerCard: some View {
-        let modeBinding = Binding<String>(
-            get: { store.status?.mode ?? "nat" },
-            set: { store.setMode($0) }
-        )
-        return ControlCenterCard(padding: 10) {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("Mode", selection: modeBinding) {
-                    Text("NAT (All Apps)").tag("nat")
-                    Text("Stealth Proxy").tag("proxy")
-                    Text("Both").tag("both")
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+        if store.isPhoneToMac {
+            let portBinding = Binding<Int>(
+                get: { store.phoneProxyPort },
+                set: { store.setDirection("phone-to-mac", phonePort: $0) }
+            )
+            ControlCenterCard(padding: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("iPhone Port", selection: portBinding) {
+                        Text("8888 (Relay)").tag(8888)
+                        Text("1082 (Shadow)").tag(1082)
+                        Text("1080 (SOCKS)").tag(1080)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
 
-                Text(modeDescription(store.status?.mode ?? "nat"))
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
+                    Text("Tunnels Mac browsers & apps over USB to your iPhone relay app.")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
 
-                if let proxyAddr = store.status?.proxy_addr, !proxyAddr.isEmpty {
                     HStack {
-                        Image(systemName: "network")
+                        Image(systemName: "terminal")
                             .font(.system(size: 10))
                             .foregroundColor(.secondary)
-                        Text(proxyAddr)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.primary)
+                        Text("ALL_PROXY=http://\(store.localRelayAddr)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .lineLimit(1)
                         Spacer()
                         Button(store.copiedProxy ? "Copied" : "Copy") {
-                            store.copyToClipboard(proxyAddr)
+                            store.copyToClipboard("export ALL_PROXY=http://\(store.localRelayAddr)")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -611,13 +747,54 @@ struct PopoverContentView: View {
                     .cornerRadius(8)
                 }
             }
+        } else {
+            let modeBinding = Binding<String>(
+                get: { store.status?.mode ?? "nat" },
+                set: { store.setMode($0) }
+            )
+            ControlCenterCard(padding: 10) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Mode", selection: modeBinding) {
+                        Text("NAT (All Apps)").tag("nat")
+                        Text("Stealth Proxy").tag("proxy")
+                        Text("Both").tag("both")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+
+                    Text(modeDescription(store.status?.mode ?? "nat"))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+
+                    if let proxyAddr = store.status?.proxy_addr, !proxyAddr.isEmpty {
+                        HStack {
+                            Image(systemName: "network")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                            Text(proxyAddr)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Button(store.copiedProxy ? "Copied" : "Copy") {
+                                store.copyToClipboard(proxyAddr)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.05))
+                        .cornerRadius(8)
+                    }
+                }
+            }
         }
     }
 
     // MARK: - Live Telemetry Strip
 
     private func telemetryCard(_ st: StatusResponse) -> some View {
-        let target = store.connectedDeviceCount > 1 ? "Devices" : "iPhone"
+        let target = store.isPhoneToMac ? "MacBook" : (store.connectedDeviceCount > 1 ? "Devices" : "iPhone")
         return ControlCenterCard(padding: 10) {
             HStack(spacing: 12) {
                 HStack(spacing: 7) {

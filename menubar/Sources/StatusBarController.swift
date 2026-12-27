@@ -153,6 +153,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
 
         menu.addItem(.separator())
 
+        // Direction quick switch
+        let phoneToMac = store.isPhoneToMac
+        let macToPhoneItem = NSMenuItem(title: "Mac → iPhone (Share Mac Wi-Fi)", action: #selector(menuDirMacToPhone), keyEquivalent: "")
+        macToPhoneItem.target = self
+        macToPhoneItem.state = phoneToMac ? .off : .on
+        macToPhoneItem.isEnabled = !offline
+        menu.addItem(macToPhoneItem)
+
+        let phoneToMacItem = NSMenuItem(title: "iPhone → Mac (Use iPhone Wi-Fi)", action: #selector(menuDirPhoneToMac), keyEquivalent: "")
+        phoneToMacItem.target = self
+        phoneToMacItem.state = phoneToMac ? .on : .off
+        phoneToMacItem.isEnabled = !offline
+        menu.addItem(phoneToMacItem)
+
+        menu.addItem(.separator())
+
         // Auto-Share toggle
         let autoOn = store.status?.auto_start ?? false
         let autoItem = NSMenuItem(title: "Auto-Share on Plug-In", action: #selector(menuToggleAutoShare), keyEquivalent: "")
@@ -190,11 +206,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
             return "SkyBridge — Personal Hotspot Conflict"
         }
         if store.isSharingActive {
+            if store.isPhoneToMac {
+                return "SkyBridge — Live (iPhone → Mac)"
+            }
             let count = store.connectedDeviceCount
             if count > 1 {
                 return "SkyBridge — Live (\(count) Devices)"
             }
             return "SkyBridge — Live (TTL 64)"
+        }
+        if store.status?.state == "waiting_phone_proxy" {
+            return "SkyBridge — Open iPhone Relay (:\(store.phoneProxyPort))"
         }
         if store.status?.enabled == true {
             return "SkyBridge — Waiting for USB…"
@@ -224,6 +246,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSM
     @objc private func menuToggleAutoShare() {
         let current = store.status?.auto_start ?? false
         store.setAutoStart(!current)
+    }
+
+    @objc private func menuDirMacToPhone() {
+        store.setDirection("mac-to-phone")
+    }
+
+    @objc private func menuDirPhoneToMac() {
+        store.setDirection("phone-to-mac")
     }
 
     @objc private func menuOpenPopover() {

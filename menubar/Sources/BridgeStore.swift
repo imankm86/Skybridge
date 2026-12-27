@@ -79,6 +79,14 @@ final class BridgeStore: ObservableObject {
         runCLI(["-json", "mode", mode])
     }
 
+    func setDirection(_ direction: String, phonePort: Int? = nil) {
+        var args = ["-json", "direction", direction]
+        if let port = phonePort, port > 0 {
+            args.append(String(port))
+        }
+        runCLI(args)
+    }
+
     func cycleMode() {
         let order = ["nat", "proxy", "both"]
         let cur = status?.mode ?? "nat"
@@ -288,6 +296,30 @@ final class BridgeStore: ObservableObject {
 
     var isSharingActive: Bool {
         status?.state == "active"
+    }
+
+    var isPhoneToMac: Bool {
+        status?.direction == "phone_to_mac"
+    }
+
+    var phoneProxyPort: Int {
+        let p = status?.phone_proxy_port ?? 8888
+        return p > 0 ? p : 8888
+    }
+
+    var localRelayAddr: String {
+        if let addr = status?.local_relay_addr, !addr.isEmpty {
+            return addr
+        }
+        return "127.0.0.1:10888"
+    }
+
+    var isPhoneProxyReachable: Bool {
+        status?.phone_proxy_reachable ?? false
+    }
+
+    var isSysProxyActive: Bool {
+        status?.sys_proxy_active ?? false
     }
 
     var connectedDeviceCount: Int {

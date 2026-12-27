@@ -22,6 +22,7 @@ type DaemonClient interface {
 	Start(ctx context.Context) (control.StatusSnapshot, error)
 	Stop(ctx context.Context) (control.StatusSnapshot, error)
 	SetMode(ctx context.Context, mode config.Mode) (control.StatusSnapshot, error)
+	SetDirection(ctx context.Context, dir config.Direction, phoneProxyPort int) (control.StatusSnapshot, error)
 	SetAutoStart(ctx context.Context, enabled bool) (control.StatusSnapshot, error)
 	CheckUSB(ctx context.Context) (control.StatusSnapshot, error)
 	Doctor(ctx context.Context) (control.DoctorReport, error)
@@ -107,6 +108,20 @@ func Handler(client DaemonClient) http.Handler {
 			return
 		}
 		st, err := client.SetMode(r.Context(), req.Mode)
+		if err != nil {
+			writeJSON(w, http.StatusOK, fallbackStatus(r.Context()))
+			return
+		}
+		writeJSON(w, http.StatusOK, uiStatus{StatusSnapshot: st})
+	})
+
+	mux.HandleFunc("/api/direction", func(w http.ResponseWriter, r *http.Request) {
+		var req control.DirectionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		st, err := client.SetDirection(r.Context(), req.Direction, req.PhoneProxyPort)
 		if err != nil {
 			writeJSON(w, http.StatusOK, fallbackStatus(r.Context()))
 			return

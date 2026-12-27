@@ -424,6 +424,11 @@
         </button>
       </div>
 
+      <div id="dirBar" class="seg-bar" style="grid-template-columns:1fr 1fr;">
+        <button class="seg-opt dir-opt active" data-dir="mac_to_phone">Mac → iPhone</button>
+        <button class="seg-opt dir-opt" data-dir="phone_to_mac">iPhone → Mac</button>
+      </div>
+
       <div class="flow-row">
         <!-- Wi-Fi Node -->
         <div class="node">
@@ -665,27 +670,63 @@ function render(st) {
   sw.className = 'mac-switch' + (st.enabled ? ' on' : '');
   sw.disabled = !!st.daemon_offline;
 
+  const p2m = st.direction === 'phone_to_mac';
+  const phonePort = st.phone_proxy_port || 8888;
+  const relayAddr = st.local_relay_addr || '127.0.0.1:10888';
+
+  document.querySelectorAll('.dir-opt').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.dir === (p2m ? 'phone_to_mac' : 'mac_to_phone'));
+    btn.disabled = !!st.daemon_offline;
+  });
+
   // Bridge Nodes
-  $('wifiTitle').textContent = up.interface || 'en0';
-  $('wifiSub').textContent = up.captive_portal ? 'Portal' : (up.online ? 'Online' : (up.interface ? 'Offline' : 'Ready'));
-  $('wifiNode').className = 'node-circle' + (up.captive_portal ? ' amber' : (up.online ? ' blue' : ''));
+  if (p2m) {
+    $('wifiTitle').textContent = 'iPhone';
+    $('wifiSub').textContent = st.phone_proxy_reachable ? 'Wi-Fi OK' : (usb.usb_connected ? 'Open App' : 'Unplugged');
+    $('wifiNode').className = 'node-circle' + (usb.usb_connected ? (st.phone_proxy_reachable ? ' emerald' : ' amber') : '');
 
-  $('macNode').className = 'node-circle' + (live ? ' indigo' : '');
-  $('ttlShield').classList.toggle('hidden', !(live && st.pf_active));
-  $('macSub').textContent = (live && st.pf_active) ? 'TTL 64' : (live ? 'Bridge' : 'Host');
+    $('macNode').className = 'node-circle' + (live ? ' indigo' : '');
+    $('ttlShield').classList.add('hidden');
+    $('macSub').textContent = `Port ${phonePort}`;
 
-  $('phoneNode').className = 'node-circle' + (conflict ? ' red' : (usb.usb_connected ? (live ? ' emerald' : ' teal') : ''));
-  $('countBadge').classList.toggle('hidden', count <= 1);
-  $('countBadge').textContent = String(count);
-  $('phoneTitle').textContent = count > 1 ? `${count} Devices` : 'iPhone';
-  $('phoneSub').textContent = conflict ? 'Conflict' : (live ? 'Online' : (usb.usb_connected ? 'USB OK' : 'Unplugged'));
+    $('phoneNode').className = 'node-circle' + (live && st.sys_proxy_active ? ' blue' : '');
+    $('countBadge').classList.add('hidden');
+    $('phoneTitle').textContent = 'MacBook';
+    $('phoneSub').textContent = st.sys_proxy_active ? 'Online' : 'Ready';
 
-  renderConnector($('conn1'), live && up.online, 'blue');
-  renderConnector($('conn2'), live && usb.usb_connected && !conflict, 'emerald');
+    renderConnector($('conn1'), live && st.phone_proxy_reachable, 'emerald');
+    renderConnector($('conn2'), live && st.sys_proxy_active, 'blue');
+  } else {
+    $('wifiTitle').textContent = up.interface || 'en0';
+    $('wifiSub').textContent = up.captive_portal ? 'Portal' : (up.online ? 'Online' : (up.interface ? 'Offline' : 'Ready'));
+    $('wifiNode').className = 'node-circle' + (up.captive_portal ? ' amber' : (up.online ? ' blue' : ''));
+
+    $('macNode').className = 'node-circle' + (live ? ' indigo' : '');
+    $('ttlShield').classList.toggle('hidden', !(live && st.pf_active));
+    $('macSub').textContent = (live && st.pf_active) ? 'TTL 64' : (live ? 'Bridge' : 'Host');
+
+    $('phoneNode').className = 'node-circle' + (conflict ? ' red' : (usb.usb_connected ? (live ? ' emerald' : ' teal') : ''));
+    $('countBadge').classList.toggle('hidden', count <= 1);
+    $('countBadge').textContent = String(count);
+    $('phoneTitle').textContent = count > 1 ? `${count} Devices` : 'iPhone';
+    $('phoneSub').textContent = conflict ? 'Conflict' : (live ? 'Online' : (usb.usb_connected ? 'USB OK' : 'Unplugged'));
+
+    renderConnector($('conn1'), live && up.online, 'blue');
+    renderConnector($('conn2'), live && usb.usb_connected && !conflict, 'emerald');
+  }
 
   // Bridge detail
   const detail = $('bridgeDetailArea');
-  if (up.captive_portal) {
+  if (p2m) {
+    if (st.state === 'waiting_phone_proxy') {
+      detail.innerHTML = `<div class="alert-box warn"><span>Open SkyBridge Relay on your iPhone and tap Start (port ${phonePort}).</span></div>`;
+    } else {
+      detail.innerHTML = `<div class="chips-row">
+        <span class="chip"><span class="chip-dot ${live ? 'live' : (st.phone_proxy_reachable ? 'ready' : '')}"></span>${live ? 'System Proxy Active' : (st.phone_proxy_reachable ? 'iPhone Relay Ready' : 'Waiting for iPhone')}</span>
+        <span class="chip cc-muted tabular">${esc(relayAddr)}</span>
+      </div>`;
+    }
+  } else if (up.captive_portal) {
     detail.innerHTML = `
       <div class="alert-box warn">
         <span>Airline Wi-Fi sign-in required</span>
@@ -723,7 +764,17 @@ function render(st) {
   $('modeDesc').textContent = modeDescs[mode] || modeDescs.nat;
   $('proxyCopyRow').classList.toggle('hidden', mode === 'nat' || !st.proxy_addr);
   $('proxyAddrText').textContent = st.proxy_addr || '';
-  document.querySelectorAll('.seg-opt').forEach(btn => {
+  document.querySelectorAll('.dir-opt').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    render(await api('/api/direction', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction: btn.dataset.dir })
+    }));
+  });
+});
+
+document.querySelectorAll('.seg-opt:not(.dir-opt)').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.mode === mode);
   });
 
@@ -733,8 +784,8 @@ function render(st) {
   // Telemetry
   const showTele = live || st.session_bytes_in > 0 || st.session_bytes_out > 0;
   $('telemetryCard').classList.toggle('hidden', !showTele);
-  $('downLabel').textContent = count > 1 ? 'To Devices' : 'To iPhone';
-  $('upLabel').textContent = count > 1 ? 'From Devices' : 'From iPhone';
+  $('downLabel').textContent = p2m ? 'To MacBook' : (count > 1 ? 'To Devices' : 'To iPhone');
+  $('upLabel').textContent = p2m ? 'From MacBook' : (count > 1 ? 'From Devices' : 'From iPhone');
   $('downVal').textContent = `${fmtBytes(st.session_bytes_out)} · ${fmtBytes(Math.round(st.rate_out_bps || 0))}/s`;
   $('upVal').textContent = `${fmtBytes(st.session_bytes_in)} · ${fmtBytes(Math.round(st.rate_in_bps || 0))}/s`;
 
@@ -791,7 +842,17 @@ $('modeTileBtn').addEventListener('click', () => {
   if (latest) render(latest);
 });
 
-document.querySelectorAll('.seg-opt').forEach(btn => {
+document.querySelectorAll('.dir-opt').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    render(await api('/api/direction', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction: btn.dataset.dir })
+    }));
+  });
+});
+
+document.querySelectorAll('.seg-opt:not(.dir-opt)').forEach(btn => {
   btn.addEventListener('click', async () => {
     render(await api('/api/mode', {
       method: 'POST',

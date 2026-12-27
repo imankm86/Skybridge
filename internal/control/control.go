@@ -22,10 +22,15 @@ import (
 
 // StatusSnapshot is the full runtime view returned by `GET /status`.
 type StatusSnapshot struct {
-	State          string            `json:"state"`
-	Enabled        bool              `json:"enabled"`
-	AutoStart      bool              `json:"auto_start"`
-	Mode           config.Mode       `json:"mode"`
+	State               string              `json:"state"`
+	Enabled             bool                `json:"enabled"`
+	AutoStart           bool                `json:"auto_start"`
+	Direction           config.Direction    `json:"direction"`
+	PhoneProxyPort      int                 `json:"phone_proxy_port,omitempty"`
+	LocalRelayAddr      string              `json:"local_relay_addr,omitempty"`
+	PhoneProxyReachable bool                `json:"phone_proxy_reachable"`
+	SysProxyActive      bool                `json:"sys_proxy_active"`
+	Mode                config.Mode         `json:"mode"`
 	HostIP         string            `json:"host_ip"`
 	ClientIP       string            `json:"client_ip"`
 	ProxyAddr      string            `json:"proxy_addr,omitempty"`
@@ -71,6 +76,12 @@ type ModeRequest struct {
 	Mode config.Mode `json:"mode"`
 }
 
+// DirectionRequest switches sharing direction and optional iPhone proxy port via `POST /direction`.
+type DirectionRequest struct {
+	Direction      config.Direction `json:"direction"`
+	PhoneProxyPort int              `json:"phone_proxy_port,omitempty"`
+}
+
 // AutoRequest toggles auto-start on USB plug-in via `POST /auto`.
 type AutoRequest struct {
 	Enabled bool `json:"enabled"`
@@ -82,6 +93,7 @@ type Handler interface {
 	StartSharing(ctx context.Context) error
 	StopSharing(ctx context.Context) error
 	SetMode(ctx context.Context, mode config.Mode) error
+	SetDirection(ctx context.Context, dir config.Direction, phoneProxyPort int) error
 	SetAutoStart(enabled bool)
 	CheckUSB(ctx context.Context) (StatusSnapshot, error)
 	Doctor(ctx context.Context) DoctorReport
@@ -104,6 +116,7 @@ func NewServer(socketPath string, h Handler) *Server {
 	mux.HandleFunc("/start", s.handleStart)
 	mux.HandleFunc("/stop", s.handleStop)
 	mux.HandleFunc("/mode", s.handleMode)
+	mux.HandleFunc("/direction", s.handleDirection)
 	mux.HandleFunc("/auto", s.handleAuto)
 	mux.HandleFunc("/check-usb", s.handleCheckUSB)
 	mux.HandleFunc("/doctor", s.handleDoctor)
@@ -189,6 +202,27 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.handler.SetMode(r.Context(), req.Mode); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.handler.Status())
+}
+
+func (s *Server) handleDirection(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req DirectionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if !req.Direction.Valid() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid direction %q", req.Direction)})
+		return
+	}
+	if err := s.handler.SetDirection(r.Context(), req.Direction, req.PhoneProxyPort); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -326,6 +360,12 @@ func (c *Client) Stop(ctx context.Context) (StatusSnapshot, error) {
 func (c *Client) SetMode(ctx context.Context, mode config.Mode) (StatusSnapshot, error) {
 	var st StatusSnapshot
 	err := c.do(ctx, http.MethodPost, "/mode", ModeRequest{Mode: mode}, &st)
+	return st, err
+}
+
+func (c *Client) SetDirection(ctx context.Context, dir config.Direction, phoneProxyPort int) (StatusSnapshot, error) {
+	var st StatusSnapshot
+	err := c.do(ctx, http.MethodPost, "/direction", DirectionRequest{Direction: dir, PhoneProxyPort: phoneProxyPort}, &st)
 	return st, err
 }
 
