@@ -3,13 +3,12 @@ import SwiftUI
 
 @main
 struct SkyBridgeMenuApp: App {
-    @StateObject private var store = BridgeStore()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra("SkyBridge", systemImage: store.iconName) {
-            PopoverContentView(store: store)
+        Settings {
+            EmptyView()
         }
-        .menuBarExtraStyle(.window)
     }
 }
 
