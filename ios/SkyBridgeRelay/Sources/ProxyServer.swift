@@ -18,6 +18,7 @@ final class RelayServer: ObservableObject {
 
     private let queue = DispatchQueue(label: "com.skybridge.relay.net", qos: .userInitiated, attributes: .concurrent)
     private var listener: NWListener?
+    private let sessionRegistry = SessionRegistry()
     private let pathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
 
     init() {
@@ -79,6 +80,8 @@ final class RelayServer: ObservableObject {
                     self.totalConnections += 1
                     self.activeConnections += 1
                 }
+                let sessionID = UUID()
+                let registry = self.sessionRegistry
                 let session = ProxySession(
                     client: clientConn,
                     queue: self.queue,
@@ -89,12 +92,14 @@ final class RelayServer: ObservableObject {
                         Task { @MainActor in self?.bytesToMac += UInt64(n) }
                     },
                     onClose: { [weak self] in
+                        registry.remove(sessionID)
                         Task { @MainActor in
                             guard let self else { return }
                             self.activeConnections = max(0, self.activeConnections - 1)
                         }
                     }
                 )
+                registry.add(session, id: sessionID)
                 session.start()
             }
 
@@ -109,6 +114,7 @@ final class RelayServer: ObservableObject {
     func stop() {
         listener?.cancel()
         listener = nil
+        sessionRegistry.closeAll()
         isRunning = false
         startedAt = nil
         activeConnections = 0
@@ -126,6 +132,35 @@ final class RelayServer: ObservableObject {
         totalConnections = 0
         bytesToMac = 0
         bytesFromMac = 0
+    }
+}
+
+// MARK: - Active Session Registry (keeps ProxySession alive until closed)
+
+private final class SessionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [UUID: ProxySession] = [:]
+
+    func add(_ session: ProxySession, id: UUID) {
+        lock.lock()
+        sessions[id] = session
+        lock.unlock()
+    }
+
+    func remove(_ id: UUID) {
+        lock.lock()
+        sessions.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func closeAll() {
+        lock.lock()
+        let all = Array(sessions.values)
+        sessions.removeAll()
+        lock.unlock()
+        for s in all {
+            s.forceClose()
+        }
     }
 }
 
@@ -509,6 +544,10 @@ private final class ProxySession: @unchecked Sendable {
             }
             next()
         }
+    }
+
+    func forceClose() {
+        close()
     }
 
     private func close() {

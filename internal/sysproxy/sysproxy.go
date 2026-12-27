@@ -212,7 +212,7 @@ func (m *Manager) detectTargetServices(ctx context.Context) []string {
 		if line == "Wi-Fi" {
 			hasWiFi = true
 			found = append(found, line)
-		} else if strings.Contains(line, "Ethernet") || strings.Contains(line, "USB 10/100") {
+		} else if strings.Contains(line, "Ethernet") || strings.Contains(line, "USB 10/100") || strings.Contains(line, "iPhone USB") {
 			found = append(found, line)
 		}
 	}

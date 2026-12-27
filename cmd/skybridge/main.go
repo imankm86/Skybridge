@@ -235,16 +235,18 @@ func renderStatus(st control.StatusSnapshot, asJSON bool) {
 	}
 	fmt.Printf("iPhone USB      : %s\n", usbDesc)
 
-	if st.Lease != nil {
-		fmt.Printf("iPhone Lease    : %s (MAC %s, host %q)\n", st.Lease.IP, st.Lease.MAC, st.Lease.Hostname)
-	} else if st.USB.Tether.Active {
-		devices := "awaiting device attachment"
-		if len(st.USB.Tether.Devices) > 0 {
-			devices = strings.Join(st.USB.Tether.Devices, ", ")
+	if st.Direction != config.DirectionPhoneToMac {
+		if st.Lease != nil {
+			fmt.Printf("iPhone Lease    : %s (MAC %s, host %q)\n", st.Lease.IP, st.Lease.MAC, st.Lease.Hostname)
+		} else if st.USB.Tether.Active {
+			devices := "awaiting device attachment"
+			if len(st.USB.Tether.Devices) > 0 {
+				devices = strings.Join(st.USB.Tether.Devices, ", ")
+			}
+			fmt.Printf("USB Tetherator  : ACTIVE (macOS native, primary=%s, devices: %s)\n", st.USB.Tether.PrimaryInterface, devices)
+		} else if st.Enabled {
+			fmt.Printf("iPhone Lease    : waiting for USB tethering / DHCP (%s -> %s)\n", st.HostIP, st.ClientIP)
 		}
-		fmt.Printf("USB Tetherator  : ACTIVE (macOS native, primary=%s, devices: %s)\n", st.USB.Tether.PrimaryInterface, devices)
-	} else if st.Enabled {
-		fmt.Printf("iPhone Lease    : waiting for USB tethering / DHCP (%s -> %s)\n", st.HostIP, st.ClientIP)
 	}
 
 	upDesc := "none"
