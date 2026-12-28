@@ -78,6 +78,8 @@ type Supervisor struct {
 	cfg  config.Config
 	deps Deps
 
+	reconcileMu sync.Mutex // Serializes state transitions & port bind/teardown across ticker and API calls.
+
 	mu                  sync.RWMutex
 	state               string
 	enabled             bool
@@ -186,6 +188,8 @@ func (s *Supervisor) Run(ctx context.Context) {
 // Shutdown cleanly tears down all running services, pf rules, and USB IP configuration.
 func (s *Supervisor) Shutdown(ctx context.Context) error {
 	s.logf("shutting down skybridged")
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
 	s.mu.Lock()
 	s.enabled = false
 	s.mu.Unlock()
@@ -205,6 +209,8 @@ func (s *Supervisor) StartSharing(ctx context.Context) error {
 
 // StopSharing disables internet sharing and cleanly tears down rules/services.
 func (s *Supervisor) StopSharing(ctx context.Context) error {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
 	s.mu.Lock()
 	s.enabled = false
 	s.mu.Unlock()
@@ -217,6 +223,8 @@ func (s *Supervisor) SetMode(ctx context.Context, mode config.Mode) error {
 	if !mode.Valid() {
 		return fmt.Errorf("invalid mode %q", mode)
 	}
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
 	s.mu.Lock()
 	prev := s.mode
 	s.mode = mode
@@ -226,7 +234,7 @@ func (s *Supervisor) SetMode(ctx context.Context, mode config.Mode) error {
 	s.logf("mode changed: %s -> %s", prev, mode)
 	if wasActive {
 		_ = s.teardownSession(ctx, "recovering")
-		s.Reconcile(ctx)
+		s.reconcileLocked(ctx)
 	}
 	return nil
 }
@@ -240,6 +248,8 @@ func (s *Supervisor) SetDirection(ctx context.Context, dir config.Direction, pho
 		return fmt.Errorf("invalid phone proxy port %d", phoneProxyPort)
 	}
 
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
 	s.mu.Lock()
 	prevDir := s.direction
 	prevPort := s.phoneProxyPort
@@ -257,7 +267,7 @@ func (s *Supervisor) SetDirection(ctx context.Context, dir config.Direction, pho
 		_ = s.teardownSession(ctx, "recovering")
 	}
 	if enabled || needRestart {
-		s.Reconcile(ctx)
+		s.reconcileLocked(ctx)
 	}
 	return nil
 }
@@ -299,6 +309,12 @@ func (s *Supervisor) CheckUSB(ctx context.Context) (control.StatusSnapshot, erro
 
 // Reconcile runs one iteration of hardware detection, sleep/wake recovery, and session management.
 func (s *Supervisor) Reconcile(ctx context.Context) {
+	s.reconcileMu.Lock()
+	defer s.reconcileMu.Unlock()
+	s.reconcileLocked(ctx)
+}
+
+func (s *Supervisor) reconcileLocked(ctx context.Context) {
 	now := time.Now()
 
 	// Detect macOS sleep/wake via wall-clock gap much larger than PollInterval.

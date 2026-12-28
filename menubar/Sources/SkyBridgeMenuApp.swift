@@ -662,7 +662,7 @@ struct PopoverContentView: View {
                             Text(store.isPhoneToMac ? "Relay Port" : "Mode")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(.primary)
-                            Text(store.isPhoneToMac ? "iPhone :\(store.phoneProxyPort)" : modeLabel(mode))
+                            Text(store.isPhoneToMac ? "Port \(store.phoneProxyPort)" : modeLabel(mode))
                                 .font(.system(size: 10.5))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)

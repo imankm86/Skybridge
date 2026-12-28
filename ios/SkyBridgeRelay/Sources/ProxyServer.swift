@@ -16,9 +16,13 @@ final class RelayServer: ObservableObject {
     @Published var startedAt: Date?
     @Published var lastError: String?
 
-    private let queue = DispatchQueue(label: "com.skybridge.relay.net", qos: .userInitiated, attributes: .concurrent)
+    private let listenerQueue = DispatchQueue(label: "com.skybridge.relay.listener", qos: .userInitiated)
+    private let cleanupQueue = DispatchQueue(label: "com.skybridge.relay.cleanup", qos: .utility)
     private var listener: NWListener?
+    private var runGeneration: UInt64 = 0
     private let sessionRegistry = SessionRegistry()
+    private let metrics = RelayMetrics()
+    private var metricsTimer: Timer?
     private let pathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
 
     init() {
@@ -29,9 +33,17 @@ final class RelayServer: ObservableObject {
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "com.skybridge.relay.path"))
+
+        // Publish throttled metrics twice per second so high-throughput transfers never flood MainActor.
+        metricsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncMetrics()
+            }
+        }
     }
 
     deinit {
+        metricsTimer?.invalidate()
         pathMonitor.cancel()
         listener?.cancel()
     }
@@ -45,23 +57,31 @@ final class RelayServer: ObservableObject {
             return
         }
 
+        runGeneration &+= 1
+        let gen = runGeneration
+
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
 
-            let ln = try NWListener(using: params)
+            // Listen dual-stack on nwPort so iOS usbmuxd can connect via either 127.0.0.1 or ::1.
+            let ln = try NWListener(using: params, on: nwPort)
             ln.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.runGeneration == gen else { return }
                     switch state {
                     case .ready:
                         self.isRunning = true
-                        self.startedAt = Date()
+                        if self.startedAt == nil {
+                            self.startedAt = Date()
+                        }
                         self.lastError = nil
                     case .failed(let err):
                         self.isRunning = false
+                        self.startedAt = nil
                         self.lastError = err.localizedDescription
+                        self.listener?.cancel()
+                        self.listener = nil
                     case .cancelled:
                         self.isRunning = false
                         self.startedAt = nil
@@ -71,32 +91,20 @@ final class RelayServer: ObservableObject {
                 }
             }
 
-            ln.newConnectionHandler = { [weak self] clientConn in
-                guard let self else {
-                    clientConn.cancel()
-                    return
-                }
-                Task { @MainActor in
-                    self.totalConnections += 1
-                    self.activeConnections += 1
-                }
+            let registry = self.sessionRegistry
+            let metrics = self.metrics
+            ln.newConnectionHandler = { clientConn in
+                metrics.connectionOpened()
                 let sessionID = UUID()
-                let registry = self.sessionRegistry
+                let sessionQueue = DispatchQueue(label: "com.skybridge.relay.session.\(sessionID.uuidString)", qos: .userInitiated)
                 let session = ProxySession(
                     client: clientConn,
-                    queue: self.queue,
-                    onBytesFromMac: { [weak self] n in
-                        Task { @MainActor in self?.bytesFromMac += UInt64(n) }
-                    },
-                    onBytesToMac: { [weak self] n in
-                        Task { @MainActor in self?.bytesToMac += UInt64(n) }
-                    },
-                    onClose: { [weak self] in
+                    queue: sessionQueue,
+                    onBytesFromMac: { n in metrics.addFromMac(n) },
+                    onBytesToMac: { n in metrics.addToMac(n) },
+                    onClose: {
                         registry.remove(sessionID)
-                        Task { @MainActor in
-                            guard let self else { return }
-                            self.activeConnections = max(0, self.activeConnections - 1)
-                        }
+                        metrics.connectionClosed()
                     }
                 )
                 registry.add(session, id: sessionID)
@@ -104,20 +112,32 @@ final class RelayServer: ObservableObject {
             }
 
             listener = ln
-            ln.start(queue: queue)
+            isRunning = true
+            startedAt = Date()
+            ln.start(queue: listenerQueue)
         } catch {
             lastError = error.localizedDescription
             isRunning = false
+            startedAt = nil
         }
     }
 
     func stop() {
-        listener?.cancel()
+        runGeneration &+= 1
+        let oldListener = listener
         listener = nil
-        sessionRegistry.closeAll()
         isRunning = false
         startedAt = nil
         activeConnections = 0
+        metrics.resetActive()
+
+        let registry = sessionRegistry
+        cleanupQueue.async {
+            oldListener?.stateUpdateHandler = nil
+            oldListener?.newConnectionHandler = nil
+            oldListener?.cancel()
+            registry.closeAll()
+        }
     }
 
     func setPort(_ newPort: UInt16) {
@@ -129,9 +149,73 @@ final class RelayServer: ObservableObject {
     }
 
     func resetCounters() {
-        totalConnections = 0
-        bytesToMac = 0
-        bytesFromMac = 0
+        metrics.resetAll()
+        syncMetrics()
+    }
+
+    private func syncMetrics() {
+        let snap = metrics.snapshot()
+        if activeConnections != snap.active { activeConnections = snap.active }
+        if totalConnections != snap.total { totalConnections = snap.total }
+        if bytesToMac != snap.toMac { bytesToMac = snap.toMac }
+        if bytesFromMac != snap.fromMac { bytesFromMac = snap.fromMac }
+    }
+}
+
+// MARK: - Lock-Protected Throttled Metrics
+
+private final class RelayMetrics: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: Int = 0
+    private var total: UInt64 = 0
+    private var toMac: UInt64 = 0
+    private var fromMac: UInt64 = 0
+
+    func connectionOpened() {
+        lock.lock()
+        active += 1
+        total += 1
+        lock.unlock()
+    }
+
+    func connectionClosed() {
+        lock.lock()
+        active = max(0, active - 1)
+        lock.unlock()
+    }
+
+    func addToMac(_ n: Int) {
+        guard n > 0 else { return }
+        lock.lock()
+        toMac += UInt64(n)
+        lock.unlock()
+    }
+
+    func addFromMac(_ n: Int) {
+        guard n > 0 else { return }
+        lock.lock()
+        fromMac += UInt64(n)
+        lock.unlock()
+    }
+
+    func resetActive() {
+        lock.lock()
+        active = 0
+        lock.unlock()
+    }
+
+    func resetAll() {
+        lock.lock()
+        total = 0
+        toMac = 0
+        fromMac = 0
+        lock.unlock()
+    }
+
+    func snapshot() -> (active: Int, total: UInt64, toMac: UInt64, fromMac: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (active, total, toMac, fromMac)
     }
 }
 
@@ -210,8 +294,7 @@ private final class ProxySession: @unchecked Sendable {
     private func readInitialHandshake() {
         client.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let error {
-                _ = error
+            if error != nil {
                 self.close()
                 return
             }
@@ -247,7 +330,6 @@ private final class ProxySession: @unchecked Sendable {
         }
         buffer.removeFirst(2 + nMethods)
 
-        // Reply: version 5, no authentication required (0x00)
         client.send(content: Data([0x05, 0x00]), completion: .contentProcessed { [weak self] err in
             if err != nil {
                 self?.close()
@@ -402,7 +484,6 @@ private final class ProxySession: @unchecked Sendable {
                 })
             }
         } else {
-            // Plain HTTP proxy request (e.g. GET http://example.com/path HTTP/1.1)
             guard let url = URL(string: target), let host = url.host else {
                 close()
                 return
@@ -561,6 +642,8 @@ private final class ProxySession: @unchecked Sendable {
         upstream = nil
         lock.unlock()
 
+        client.stateUpdateHandler = nil
+        up?.stateUpdateHandler = nil
         client.cancel()
         up?.cancel()
         onClose()
