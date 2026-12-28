@@ -331,6 +331,7 @@ private final class ProxySession: @unchecked Sendable {
             return
         }
         buffer.removeFirst(2 + nMethods)
+        buffer = Data(buffer) // Rebase startIndex to 0 after slicing Data.
 
         client.send(content: Data([0x05, 0x00]), completion: .contentProcessed { [weak self] err in
             if err != nil {
@@ -401,7 +402,7 @@ private final class ProxySession: @unchecked Sendable {
 
         let portVal = (UInt16(buffer[portOffset]) << 8) | UInt16(buffer[portOffset + 1])
         buffer.removeFirst(portOffset + 2)
-        let trailing = buffer
+        let trailing = Data(buffer)
         buffer.removeAll(keepingCapacity: false)
 
         connectUpstream(host: host, port: portVal, initialPayload: trailing) { [weak self] ok in
