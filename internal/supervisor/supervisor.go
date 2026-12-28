@@ -573,32 +573,26 @@ func (s *Supervisor) startPhoneToMacSession(ctx context.Context, usbSt usb.Devic
 }
 
 func (s *Supervisor) updateRelayCounters(st usbmux.Stats, now time.Time) {
+	// usbmux.Relay starts at 0 bytes per session (unlike OS interface counters), so no baseline subtraction is needed.
 	// Map Download (iPhone -> Mac = BytesRX) to sessionBytesOut and Upload (Mac -> iPhone = BytesTX) to sessionBytesIn
 	// so UI down/up arrows stay consistent across both directions.
 	c := netif.Counters{BytesIn: st.BytesTX, BytesOut: st.BytesRX}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.hasBaseCounters {
-		s.baseCounters = c
-		s.prevCounters = c
-		s.prevCounterTime = now
+	s.sessionBytesIn = c.BytesIn
+	s.sessionBytesOut = c.BytesOut
+	if s.hasBaseCounters {
+		dt := now.Sub(s.prevCounterTime).Seconds()
+		if dt > 0 {
+			if c.BytesIn >= s.prevCounters.BytesIn {
+				s.rateInBPS = float64(c.BytesIn-s.prevCounters.BytesIn) / dt
+			}
+			if c.BytesOut >= s.prevCounters.BytesOut {
+				s.rateOutBPS = float64(c.BytesOut-s.prevCounters.BytesOut) / dt
+			}
+		}
+	} else {
 		s.hasBaseCounters = true
-		return
-	}
-	if c.BytesIn >= s.baseCounters.BytesIn {
-		s.sessionBytesIn = c.BytesIn - s.baseCounters.BytesIn
-	}
-	if c.BytesOut >= s.baseCounters.BytesOut {
-		s.sessionBytesOut = c.BytesOut - s.baseCounters.BytesOut
-	}
-	dt := now.Sub(s.prevCounterTime).Seconds()
-	if dt > 0 {
-		if c.BytesIn >= s.prevCounters.BytesIn {
-			s.rateInBPS = float64(c.BytesIn-s.prevCounters.BytesIn) / dt
-		}
-		if c.BytesOut >= s.prevCounters.BytesOut {
-			s.rateOutBPS = float64(c.BytesOut-s.prevCounters.BytesOut) / dt
-		}
 	}
 	s.prevCounters = c
 	s.prevCounterTime = now
