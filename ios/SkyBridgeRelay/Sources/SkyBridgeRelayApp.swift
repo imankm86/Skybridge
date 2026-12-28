@@ -40,6 +40,11 @@ struct RelayDashboardView: View {
                 .padding(.vertical, 20)
             }
         }
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("--autostart") && !server.isRunning {
+                server.start()
+            }
+        }
         .onChange(of: server.isRunning) {
             UIApplication.shared.isIdleTimerDisabled = server.isRunning && keepScreenAwake
         }

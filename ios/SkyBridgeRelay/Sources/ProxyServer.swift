@@ -63,9 +63,11 @@ final class RelayServer: ObservableObject {
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
+            // Bind strictly to IPv4 loopback (127.0.0.1) so iOS usbmuxd connects cleanly
+            // without triggering iOS Local Network Privacy prompts.
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
 
-            // Listen dual-stack on nwPort so iOS usbmuxd can connect via either 127.0.0.1 or ::1.
-            let ln = try NWListener(using: params, on: nwPort)
+            let ln = try NWListener(using: params)
             ln.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
                     guard let self, self.runGeneration == gen else { return }
