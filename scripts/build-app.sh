@@ -55,6 +55,9 @@ chmod +x "${APP_DIR}/Contents/MacOS/SkyBridge"
 cp "${PREBUILT_DIR}/skybridge" "${APP_DIR}/Contents/Resources/skybridge"
 cp "${PREBUILT_DIR}/skybridged" "${APP_DIR}/Contents/Resources/skybridged"
 cp "${ROOT_DIR}/launchd/com.skybridge.daemon.plist" "${APP_DIR}/Contents/Resources/com.skybridge.daemon.plist"
+if [[ -f "${ROOT_DIR}/assets/AppIcon.icns" ]]; then
+  cp "${ROOT_DIR}/assets/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
+fi
 chmod +x "${APP_DIR}/Contents/Resources/skybridge" "${APP_DIR}/Contents/Resources/skybridged"
 
 # Bundle a self-contained helper installer invoked by the in-app "Install Background Agent" button.
@@ -80,6 +83,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>SkyBridge</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.skybridge.menu</string>
     <key>CFBundleInfoDictionaryVersion</key>
